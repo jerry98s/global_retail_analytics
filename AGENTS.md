@@ -4,10 +4,11 @@ Instructions for AI agents and automation working in this repository.
 
 ## Guidance Hierarchy
 
-This file is the single cross-agent guide: branches, commands, and do-nots live
-here only. `.cursor/rules/*.mdc` hold path-scoped facts (dbt, Flink, Spark,
-Airflow, quality, Python) and must not repeat this file. `ARCHITECTURE.md` is the
-architecture authority.
+Start from the repository root and check the current branch before choosing a
+runner or target. Cursor applies `.cursor/rules/*.mdc`; in Codex, read the
+frontmatter, then read the rules whose `globs` match the paths you will touch
+and any `alwaysApply: true` rules. These rules cover dbt, Flink, Spark, Airflow,
+quality, Python, and Terraform. `ARCHITECTURE.md` is the architecture authority.
 
 Use `ARCHITECTURE.md`, `docs/ENVIRONMENTS.md`, `docs/data-model/`, and
 `docs/decisions/ADR-*.md` for design decisions. Use `docs/runbooks/` for
@@ -36,11 +37,12 @@ logic when the user asks.
 
 ### Agent verification and review
 
-- For pipeline correctness reviews, use `$review-data-pipeline` from
-  `.agents/skills/review-data-pipeline/SKILL.md`; reviews do not authorize fixes.
-- For verifying pipeline changes, use `$verify-data-pipeline` from
-  `.agents/skills/verify-data-pipeline/SKILL.md`. Select checks for the changed
-  layer and branch; do not substitute fixture success for live-path evidence.
+- `.agents/skills/review-data-pipeline/SKILL.md` — read-only correctness review.
+- `.agents/skills/verify-data-pipeline/SKILL.md` — select verification by layer
+  and branch; fixture success is not live-path evidence.
+- `.agents/skills/sync-branches/SKILL.md` — port a specified shared change
+  between branches when requested, preserving target-specific wiring.
+  Use `$skill-name` in Codex or `/skill-name` in Cursor.
 - Before claiming success, report the checkout/commit, commands and working
   directories, exit codes, relevant test counts, and failed/skipped checks with
   reasons. Distinguish unit, integration, and deployed-cloud evidence.
@@ -51,49 +53,21 @@ logic when the user asks.
   These instructions are guidance, not deployment authorization or a security
   boundary. Hooks are not enabled by this setup.
 
-### Local Stack (Windows) — `local-testing-version`
+### Offline checks and local demo
+
+Run the unit suite from this checkout after `uv sync --group dev`. For the full
+Docker/Flink/Spark/DuckDB demo, open the `local-testing-version` worktree and
+follow its `AGENTS.md`. The local script on `main` does not expose the demo
+branch's `pos-parquet`, `spark`, or `-DbtSource` options.
 
 ```powershell
-git checkout local-testing-version
-uv sync --group dev
-.\scripts\local\run_local_stack.ps1 -Task up
-.\scripts\local\run_local_stack.ps1 -Task topics
-.\scripts\local\run_local_stack.ps1 -Task flink
-.\scripts\local\run_local_stack.ps1 -Task simulate
-.\scripts\local\run_local_stack.ps1 -Task pos-parquet
-.\scripts\local\run_local_stack.ps1 -Task spark
-.\scripts\local\run_local_stack.ps1 -Task dbt
-.\scripts\local\run_local_stack.ps1 -Task quality
-```
-
-- Default `-DbtSource iceberg`: Flink Parquet under `.local/iceberg` + local POS
-  Parquet → DuckDB; seed only `dim_date` / `dim_store` / `product_master` /
-  `inventory_opening_balance` (catalog attributes for `dim_product` and opening
-  shelf counts for `fact_inventory_snapshot`, generated from
-  `ingestion/kafka/sim_entities.py`; CI runs
-  `python -m ingestion.batch.generate_product_master --check`).
-- `-DbtSource seeds`: curated CSV fixtures (identity CI /
-  `verify_local_identity.py`).
-- Flink sources use `group-offsets` (reset `earliest`), so simulate and Flink
- can start in either order; a restart resumes from committed offsets.
-- Kafka host: `127.0.0.1:9092`. Flink UI: `http://localhost:8082`.
-- Prefer `.\.venv\Scripts\python.exe` / `dbt.exe` (stack script uses `.venv`).
-- `-Task quality`: `dbt test` (the Gold WAP gate) + GE `silver_events_local` (Silver event contract) + `pytest tests/unit`.
-- Identity graph (ADR-010): `-Task spark` runs the GraphFrames job in the
-  local Spark 3.4.1 Docker image (`infra/docker/spark`) and writes
-  `.local/iceberg/silver/identity_resolution`. The hourly job reads the
-  committed manifest under `bronze/pos_loyalty_ids`, not the POS line
-  items. A POS date that manifest does not cover fails the job before it
-  writes. `-Task all` (iceberg source)
-  includes this after POS Parquet. Spark first promotes raw Bronze to canonical
-  Silver (ADR-011). Fidelity mode requires these exports; use `-DbtSource seeds`
-  explicitly for fixtures. See `docs/runbooks/bronze-replay.md`.
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest tests/unit/ -q
+.\.venv\Scripts\python.exe -m pytest tests/unit/ -q -m unit
 ```
 
 ### Cloud Platform — `main` (and cloud work on that branch)
+
+These commands are operational entry points, not default verification. Do not
+apply infrastructure, deploy, publish, or start a cloud run without authorization.
 
 ```powershell
 # Wrapper -Task all is infrastructure + streaming smoke, not Gold E2E.
