@@ -10,6 +10,7 @@ from __future__ import annotations
 import pytest
 
 from streaming.flink_jobs import _config
+from streaming.flink_jobs.raw_bronze import capture_statements
 
 pytestmark = pytest.mark.unit
 
@@ -150,6 +151,8 @@ class TestFlinkConfContract:
         "iceberg_catalog_type",
         "iceberg_warehouse_bronze",
         "iceberg_warehouse_silver",
+        "iceberg_bronze_catalog_impl",
+        "iceberg_bronze_namespace",
         "iceberg_silver_catalog_impl",
         "iceberg_silver_namespace",
     }
@@ -175,6 +178,41 @@ class TestFlinkConfContract:
         )
         assert "catalog-impl" in glue and "GlueCatalog" in glue
         assert "catalog-type" not in glue
+
+    @pytest.mark.parametrize("stream", ["inventory", "clickstream"])
+    def test_raw_capture_keeps_hadoop_by_default(self, monkeypatch, stream):
+        monkeypatch.delenv("ICEBERG_BRONZE_CATALOG_IMPL", raising=False)
+        monkeypatch.setenv("ICEBERG_BRONZE_WAREHOUSE", "file:///tmp/iceberg")
+        # A namespace or I/O setting alone must not alter Hadoop tables.
+        monkeypatch.setenv("ICEBERG_BRONZE_NAMESPACE", "dev_bronze")
+        monkeypatch.setenv("ICEBERG_IO_IMPL", "org.apache.iceberg.aws.s3.S3FileIO")
+        cfg = _config.load_simple_yaml(_config.resolve_config_path("flink_conf.yaml"))
+        catalog, database, source, sink, insert = capture_statements(cfg, stream)
+
+        assert "'catalog-type' = 'hadoop'" in catalog
+        assert "'warehouse' = 'file:///tmp/iceberg'" in catalog
+        assert "'io-impl'" not in catalog
+        assert database == "CREATE DATABASE IF NOT EXISTS iceberg_catalog.bronze"
+        assert f"CREATE TABLE IF NOT EXISTS iceberg_catalog.bronze.{stream}_records" in sink
+        assert f"INSERT INTO iceberg_catalog.bronze.{stream}_records" in insert
+        assert f"FROM default_catalog.default_database.{stream}_records_kafka" in insert
+        assert "scan.startup.mode' = 'group-offsets'" in source
+
+    @pytest.mark.parametrize("stream", ["inventory", "clickstream"])
+    def test_raw_glue_capture_uses_existing_table_in_configured_namespace(self, monkeypatch, stream):
+        monkeypatch.setenv("ICEBERG_BRONZE_WAREHOUSE", "s3://dev-bronze/iceberg")
+        monkeypatch.setenv("ICEBERG_BRONZE_CATALOG_IMPL", "org.apache.iceberg.aws.glue.GlueCatalog")
+        monkeypatch.setenv("ICEBERG_BRONZE_NAMESPACE", "dev_bronze")
+        monkeypatch.setenv("ICEBERG_IO_IMPL", "org.apache.iceberg.aws.s3.S3FileIO")
+        cfg = _config.load_simple_yaml(_config.resolve_config_path("flink_conf.yaml"))
+        catalog, source, insert = capture_statements(cfg, stream)
+
+        assert "'catalog-impl' = 'org.apache.iceberg.aws.glue.GlueCatalog'" in catalog
+        assert "'io-impl' = 'org.apache.iceberg.aws.s3.S3FileIO'" in catalog
+        assert "'warehouse' = 's3://dev-bronze/iceberg'" in catalog
+        assert "'catalog-type'" not in catalog
+        assert f"CREATE TABLE default_catalog.default_database.{stream}_records_kafka" in source
+        assert f"INSERT INTO iceberg_catalog.dev_bronze.{stream}_records" in insert
 
     def test_inventory_dlq_topic_matches_contract(self):
         path = _config.resolve_config_path("flink_conf.yaml")

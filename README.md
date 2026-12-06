@@ -82,6 +82,11 @@ Stated plainly so the claims above can be trusted:
 - **No completed AWS run.** Terraform validates and CI checks the cloud wiring,
   but the [evidence ledger](./docs/evidence/README.md#cloud-execution-evidence)
   has no recorded cloud deployment yet.
+- **Historical replay is verified on standalone Spark/Iceberg, not on AWS.**
+  See the [Bronze replay runbook](./docs/runbooks/bronze-replay.md) for immutable
+  input lineage and the [Glue migration runbook](./docs/runbooks/iceberg-glue-migration.md)
+  for the cloud rehearsal. Exact historical Gold reproduction requires
+  warehouse dependencies beyond the Bronze snapshots.
 - **No load test.** The producer's 10,000 events/s setting is a target; the
   [benchmark table](./docs/evidence/README.md#throughput-benchmark-protocol)
   is empty until a repeatable run fills it.

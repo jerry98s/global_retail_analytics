@@ -427,7 +427,6 @@ def write_inventory_coverage(
     publish(cutoff, root, "inventory_cutoff", run_id)
     document = frontier_document(summary, rows, previous.acknowledged_retention_losses if previous else None)
     _write_text(spark, _frontier_uri(root, frontier_candidate(run_id)), json.dumps(document))
-    _prune_candidates(spark, root, previous.run_id if previous else None)
     return summary
 
 
@@ -473,15 +472,3 @@ def read_published_frontier(spark, root: str) -> PublishedFrontier | None:
     finally:
         reader.close()
     return _parse_published_frontier("\n".join(lines))
-
-
-def _prune_candidates(spark, root: str, published_run_id: str | None) -> None:
-    """Delete run frontiers older than the published one; no later publish can promote them."""
-    if published_run_id is None:
-        return
-    base, fs = _filesystem(spark, _frontier_uri(root, ""))
-    published = frontier_candidate(published_run_id)
-    for status in fs.listStatus(base):
-        name = status.getPath().getName()
-        if name.startswith("run=") and name < published:
-            fs.delete(status.getPath(), False)

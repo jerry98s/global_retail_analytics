@@ -17,7 +17,7 @@ DAGs: `orchestration/airflow/dags/`. Plugins: `orchestration/airflow/plugins/`.
 | `streaming_manual_flink_jobs` | EMR Flink submit via `streaming/bin/submit_flink_job.sh` (YARN duplicate guard, checkpoint restore) |
 | `catalog_daily_product_scd2_refresh` | `CATALOG_LIVE_MODELS` + `dim_product` SCD2, 00:00 UTC; the warehouse DAG waits for its publish (soft-fail, ADR-014) |
 | `quality_hourly_ge_checkpoint` | Hourly GE `silver_events_daily` (Silver events only) + metadata freshness SLA |
-| `lakehouse_daily_iceberg_maintenance` | Spark Iceberg compaction / snapshot expiry (`spark/maintenance/`) |
+| `lakehouse_daily_iceberg_maintenance` | Read-only Spark inspection of Iceberg snapshots and refs (`spark/maintenance/`) |
 
 Staging/intermediate models build live (not WAP). Each has exactly one building
 DAG, listed in `plugins/dbt_selectors.py`; never select `staging` or
@@ -35,6 +35,8 @@ Gold marts are clone → write → audit → publish. A failing audit leaves liv
   param), then publishes. GE does not audit Gold.
 - Table list lives in `plugins/wap_publish.py` (`WAP_TABLES` + disjoint per-DAG
   subsets). `dim_product` is catalog-only. `dim_date`/`dim_store` excluded.
+- The same transaction records `control.dataset_publication_history`.
+  Consult its receipt for an ambiguous commit before rerunning publication.
 - No-MWAA laptop runs: `python plugins/wap_publish.py <clone|publish>
   <finance|marketing|catalog>` — `WAP_SCOPES` reuses the same ownership sets;
   connects via `RS_*` env vars, never hardcoded credentials.

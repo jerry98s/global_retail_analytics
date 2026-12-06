@@ -74,8 +74,21 @@ sales and returns are never joined line to line.
 | `meta.layer_catalog` | Object registry (YAML-seeded) |
 | `meta.metric_catalog` | Metric definitions: operational from `metric_catalog.yml`, analytics from the dbt semantic layer |
 | `meta.pipeline_run` | One row per run/attempt |
+| `meta.pipeline_run_input` | Optional local projection of a pinned input version, one row per `(execution_id, input_role)` |
 | `meta.table_freshness` | Append-only row counts plus event, publication and coverage-cutoff times; the SLA uses the object's `freshness_basis` |
 | `meta.dq_check_result` | Append-only dbt / GE / reconciliation outcomes |
 | `meta.pipeline_signal` | Identity-change counts, and a quarantine rate or replay result when those inputs are present |
 
 Writes are fail-open via `scripts/common/metadata_observer.py`.
+
+The immutable `<registry>/run=<id>/inputs.json` is authoritative. Spark
+records a manifest before writing canonical data; metadata telemetry cannot
+replace it. The optional DuckDB projection retains the logical run, attempt,
+replay origin, input identity, version and timestamps.
+
+`control.dataset_publication_history` lives in the analytics database.
+The WAP transaction records one receipt per committed scope with the
+publication ID, prior publication, execution, table set and timestamp.
+When inventory is included, it also records the Spark attempt, Bronze
+snapshot and coverage from `control.inventory_publication`. A POS-only
+release does not claim inventory lineage or advance its frontier.

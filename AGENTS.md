@@ -131,7 +131,8 @@ across normal restarts and change it after Kafka topic/cluster recreation.
   are normalized away before graph build. Only verified v1.3 account-to-loyalty
   logins merge (ADR-003); devices never merge customers.
 - Iceberg maintenance (compaction, snapshot expiry) is a Spark step
-  (`spark/maintenance/iceberg_maintenance.py`); Flink 1.17 has no `CALL`.
+  (`spark/maintenance/iceberg_maintenance.py`); the cloud DAG is inspection-only
+  pending the Glue cutover rehearsal. Flink 1.17 has no `CALL`.
 - `spark/identity_resolution/graph_logic.py` is the rules source of truth;
   `generate_fixture.py` regenerates the dbt seed fixture (CI `--check`).
   CI also runs the real DataFrame/GraphFrames path via
@@ -140,6 +141,9 @@ across normal restarts and change it after Kafka topic/cluster recreation.
   `source('silver', 'identity_resolution')`; the old SQL edge/component
   models are retired. WAP unchanged — Gold marts stay dbt-built.
 - Submit: marketing DAG or `deploy_platform.ps1 -Action spark` (`--mode hourly`), and the warehouse DAG (`--mode inventory`). `--mode all` is not submitted on EMR.
+- Spark attempt manifests live under `<silver-warehouse>/execution_registry`.
+  Historical replay writes only to an isolated local filesystem. See
+  `docs/runbooks/bronze-replay.md` for the registry and WAP receipt boundaries.
 
 ## Metadata + Summary
 

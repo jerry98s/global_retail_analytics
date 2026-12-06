@@ -245,6 +245,26 @@ def resolve_files(root: str, manifest: dict) -> list[str]:
     return paths
 
 
+def extract_file_versions(root: str, manifest: dict, s3=None) -> dict[str, str]:
+    """Identify the exact immutable extract objects without listing current POS."""
+    relative_paths = [entry["relative_path"].replace("\\", "/") for entry in manifest["files"]]
+    local = local_path(root)
+    if local is not None:
+        return {relative: _digest(local / relative) for relative in relative_paths}
+    if not relative_paths:
+        return {}
+    bucket, prefix = parse_s3_uri(root)
+    if s3 is None:
+        import boto3
+
+        s3 = boto3.client("s3")
+    versions = {}
+    for relative in relative_paths:
+        head = s3.head_object(Bucket=bucket, Key=f"{prefix}{relative}")
+        versions[relative] = f"{head.get('VersionId') or 'null'}:{head['ETag']}"
+    return versions
+
+
 def local_path(uri: str) -> Path | None:
     """Local filesystem path, or ``None`` when ``uri`` is a remote store."""
     text = uri.strip()

@@ -9,23 +9,27 @@ that run's files::
     <root>/<name>/manifest            (Redshift Spectrum manifest JSON)
 
 Spectrum external tables use ``LOCATION '<root>/<name>/manifest'``. A single
-object write is atomic, so a query sees the previous run or the new one, never
-a partial or empty directory. The previous run directory is kept for queries
-still scanning it; older runs are deleted.
+object write is atomic for one table. Old run directories are retained until
+coordinated maintenance proves no reader or retained execution needs them.
 """
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
+from uuid import uuid4
 
 from pyspark.sql import DataFrame, SparkSession
 
 MANIFEST = "manifest"
-KEEP_RUNS = 2
 
 
 def new_run_id() -> str:
-    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid4().hex
 
 
 def _hadoop_path(spark: SparkSession, uri: str):
@@ -50,37 +54,78 @@ def publish(frame: DataFrame, root: str, name: str, run_id: str) -> str:
     run_uri = f"{base_uri}/run={run_id}"
     frame.withColumn("export_run_id", F.lit(run_id)).write.mode("errorifexists").parquet(run_uri)
 
-    base = _hadoop_path(spark, base_uri)
-    fs = base.getFileSystem(spark._jsc.hadoopConfiguration())
-    entries = [
+    entries = export_entries(spark, run_uri)
+    _write_current(spark, f"{base_uri}/{MANIFEST}", {"entries": entries})
+    return run_uri
+
+
+def export_entries(spark: SparkSession, run_uri: str) -> list[dict]:
+    path = _hadoop_path(spark, run_uri)
+    fs = path.getFileSystem(spark._jsc.hadoopConfiguration())
+    return [
         {
             "url": _spectrum_url(status.getPath().toString()),
             "mandatory": True,
             "meta": {"content_length": int(status.getLen())},
         }
-        for status in fs.listStatus(_hadoop_path(spark, run_uri))
+        for status in sorted(fs.listStatus(path), key=lambda item: item.getPath().getName())
         if status.getPath().getName().endswith(".parquet")
     ]
-    out = fs.create(_hadoop_path(spark, f"{base_uri}/{MANIFEST}"), True)
+
+
+def publish_release(spark: SparkSession, root: str, stream: str, run_id: str, outputs: list[dict]) -> None:
+    """Single pointer for readers that can consume a complete stream release."""
+    uri = f"{root.rstrip('/')}/releases/{stream}.json"
+    _write_current(spark, uri, {"execution_id": run_id, "exports": {
+        item["name"]: item["files"] for item in outputs
+    }})
+
+
+def _local_manifest_path(uri: str) -> Path | None:
+    parsed = urlsplit(uri)
+    if parsed.scheme == "file" and parsed.netloc in {"", "localhost"}:
+        return Path(url2pathname(parsed.path))
+    if not parsed.scheme or (os.name == "nt" and len(parsed.scheme) == 1):
+        return Path(uri)
+    return None
+
+
+def _write_current(spark: SparkSession, uri: str, document: dict) -> None:
+    data = json.dumps(document).encode("utf-8")
+    path = _local_manifest_path(uri)
+    if path is not None:
+        # Local readers must not observe a truncated pointer during replacement.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staged:
+            temp = Path(staged.name)
+            try:
+                staged.write(data)
+            except BaseException:
+                staged.close()
+                temp.unlink(missing_ok=True)
+                raise
+        try:
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+        return
+    path = _hadoop_path(spark, uri)
+    out = path.getFileSystem(spark._jsc.hadoopConfiguration()).create(path, True)
     try:
-        out.write(bytearray(json.dumps({"entries": entries}).encode("utf-8")))
+        out.write(bytearray(data))
     finally:
         out.close()
-
-    runs = sorted(
-        status.getPath().getName()
-        for status in fs.listStatus(base)
-        if status.isDirectory() and status.getPath().getName().startswith("run=")
-    )
-    for old in runs[:-KEEP_RUNS]:
-        fs.delete(_hadoop_path(spark, f"{base_uri}/{old}"), True)
-    return run_uri
 
 
 def current_files(spark: SparkSession, root: str, name: str) -> list[str]:
     """Files the manifest currently points at (for readers and tests)."""
     uri = f"{root.rstrip('/')}/{name}/{MANIFEST}"
-    text = "\n".join(spark.sparkContext.textFile(uri).collect())
+    path = _local_manifest_path(uri)
+    # Older Hadoop LocalFileSystem writes can leave a checksum sidecar for
+    # the previous pointer. Read the atomically replaced local file directly.
+    text = path.read_text(encoding="utf-8") if path is not None else "\n".join(
+        spark.sparkContext.textFile(uri).collect()
+    )
     return [entry["url"] for entry in json.loads(text)["entries"]]
 
 

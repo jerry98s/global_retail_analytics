@@ -96,6 +96,12 @@ jobs:
           --packages org.apache.iceberg:iceberg-spark-runtime-3.4_2.12:1.4.3
           tests/integration/verify_bronze_replay.py --iceberg
 
+      - name: replay a registered historical execution in isolation
+        run: >
+          spark-submit --master local[2]
+          --packages org.apache.iceberg:iceberg-spark-runtime-3.4_2.12:1.4.3
+          tests/integration/verify_historical_attempt.py
+
   unit-tests:
     name: pytest unit (offline)
     runs-on: ubuntu-latest

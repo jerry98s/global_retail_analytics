@@ -2,21 +2,25 @@
 from __future__ import annotations
 
 try:
-    from ._config import kafka_security_options
+    from ._config import iceberg_catalog_sql, kafka_security_options
+    from .lake_names import BRONZE_NAMESPACE
 except ImportError:
-    from _config import kafka_security_options
+    from _config import iceberg_catalog_sql, kafka_security_options
+    from lake_names import BRONZE_NAMESPACE
 
 
 def literal(value: object) -> str:
     return str(value).replace("'", "''")
 
 
-def capture_sql(cfg: dict, stream: str, catalog: str) -> tuple[str, str, str]:
+def capture_sql(
+    cfg: dict, stream: str, catalog: str, namespace: str = BRONZE_NAMESPACE
+) -> tuple[str, str, str]:
     if stream not in {'clickstream', 'inventory'}:
         raise ValueError(f'Unknown stream: {stream}')
     group_key = 'consumer_group_clickstream' if stream == 'clickstream' else 'consumer_group_inventory_bronze'
     source = f'default_catalog.default_database.{stream}_records_kafka'
-    target = f'{catalog}.bronze.{stream}_records'
+    target = f'{catalog}.{namespace}.{stream}_records'
     source_system = literal(cfg.get('bronze_source_system', 'retail-v1'))
     source_sql = f"""
         CREATE TABLE {source} (
@@ -66,6 +70,28 @@ def capture_sql(cfg: dict, stream: str, catalog: str) -> tuple[str, str, str]:
     return source_sql, sink_sql, insert_sql
 
 
+def capture_statements(cfg: dict, stream: str) -> tuple[str, ...]:
+    catalog = str(cfg['iceberg_catalog_name'])
+    catalog_impl = str(cfg.get('iceberg_bronze_catalog_impl') or '')
+    # Keep the existing Hadoop namespace unless explicitly using a custom catalog.
+    namespace = BRONZE_NAMESPACE
+    if catalog_impl:
+        namespace = str(cfg.get('iceberg_bronze_namespace') or BRONZE_NAMESPACE)
+    catalog_sql = iceberg_catalog_sql(
+        catalog,
+        str(cfg['iceberg_warehouse_bronze']),
+        catalog_impl,
+        str(cfg.get('iceberg_io_impl') or ''),
+        catalog_type=str(cfg['iceberg_catalog_type']),
+    )
+    source, sink, insert = capture_sql(cfg, stream, catalog, namespace)
+    if catalog_impl:
+        # A cutover must resolve the registered table, never auto-create an
+        # empty replacement if registration or namespace configuration is wrong.
+        return catalog_sql, source, insert
+    return catalog_sql, f'CREATE DATABASE IF NOT EXISTS {catalog}.{namespace}', source, sink, insert
+
+
 def run_capture(stream: str) -> None:
     # Imports are deferred so SQL contract checks need no Flink installation.
     from pyflink.datastream import CheckpointingMode, StreamExecutionEnvironment
@@ -91,14 +117,9 @@ def run_capture(stream: str) -> None:
     table_env = StreamTableEnvironment.create(env, EnvironmentSettings.in_streaming_mode())
     table_env.get_config().set_local_timezone('UTC')
     apply_state_config(env, table_env, load_simple_yaml(resolve_config_path('state.yaml')))
-    catalog = str(cfg['iceberg_catalog_name'])
-    table_env.execute_sql(f"""CREATE CATALOG {catalog} WITH (
-        'type' = 'iceberg', 'catalog-type' = '{literal(cfg['iceberg_catalog_type'])}',
-        'warehouse' = '{literal(cfg['iceberg_warehouse_bronze'])}')""")
-    table_env.execute_sql(f'CREATE DATABASE IF NOT EXISTS {catalog}.bronze')
-    source, sink, insert = capture_sql(cfg, stream, catalog)
-    table_env.execute_sql(source)
-    table_env.execute_sql(sink)
+    *setup, insert = capture_statements(cfg, stream)
+    for sql in setup:
+        table_env.execute_sql(sql)
     result = table_env.execute_sql(insert)
     if result.get_job_client() is not None:
         print(f'Started job: {result.get_job_client().get_job_id()}')

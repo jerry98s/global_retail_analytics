@@ -189,6 +189,17 @@ objects:
     freshness_sla_minutes: 1440
     is_active: true
 
+  - object_fqn: control.dataset_publication_history
+    object_type: table
+    platform_layer: gold
+    domain: platform
+    owner: analytics-engineering
+    grain: (publication_id)
+    timestamp_column: published_at
+    # Scope-specific release chains share the table; their SLAs differ.
+    freshness_sla_minutes: null
+    is_active: true
+
   - object_fqn: finance.fact_inventory_snapshot
     object_type: table
     platform_layer: gold

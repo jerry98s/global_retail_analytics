@@ -16,8 +16,9 @@ Kept free of Airflow imports so the rules are unit-testable offline.
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
 log = logging.getLogger(__name__)
 
@@ -32,7 +33,7 @@ SPARK_PACKAGES = (
 )
 PY_FILES = (
     "graph_logic.py,canonical_events.py,consumer_exports.py,event_contract.py,"
-    "kafka_frontier.py,pos_loyalty.py"
+    "kafka_frontier.py,pos_loyalty.py,execution_manifest.py,replay_inputs.py,snapshot_lineage.py"
 )
 POOL = "emr_spark"
 SCHEDULED_MODES = ("hourly", "inventory")
@@ -76,7 +77,7 @@ def spark_step(mode: str) -> dict:
         "&& cd /opt/spark-identity/identity_resolution "
         f"&& spark-submit --master yarn --deploy-mode cluster --packages {SPARK_PACKAGES} "
         f"--py-files {PY_FILES} identity_resolution_job.py "
-        f"--mode {mode} "
+        f"--mode {mode} --run-mode scheduled "
         "--bronze-warehouse {{ var.value.bronze_iceberg_warehouse }} "
         "--silver-warehouse {{ var.value.silver_iceberg_warehouse }} "
         f"{identity}"
@@ -131,12 +132,26 @@ def wait_spark_idle_task(cluster_id: str, **_: Any) -> bool:
     return not active
 
 
+def _with_logical_run(step: dict, dag_run: Any, logical_date: datetime) -> dict:
+    # Match the DAG metadata ID. Never interpolate a raw Airflow run ID into
+    # Bash: manually triggered run IDs need not be shell-safe.
+    logical_run_id = uuid5(NAMESPACE_URL, f"{dag_run.dag_id}:{dag_run.run_id}")
+    hadoop_step = step["HadoopJarStep"]
+    *runner, command = hadoop_step["Args"]
+    command = (
+        f"{command.rstrip()} --logical-run-id {logical_run_id} "
+        f"--logical-date {logical_date.date().isoformat()}"
+    )
+    return {**step, "HadoopJarStep": {**hadoop_step, "Args": [*runner, command]}}
+
+
 def submit_spark_step_task(
-    cluster_id: str, steps: list[dict], *, reconcile_inventory: bool = False, **_: Any
+    cluster_id: str, steps: list[dict], *, reconcile_inventory: bool = False, **context: Any
 ) -> list[str]:
     """PythonOperator callable run in the emr_spark pool. XCom is the step id list."""
     import boto3
 
+    steps = [_with_logical_run(step, context["dag_run"], context["logical_date"]) for step in steps]
     if reconcile_inventory:
         from inventory_frontier import promote_published_frontier_task
 

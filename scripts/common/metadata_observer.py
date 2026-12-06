@@ -13,6 +13,7 @@ Usage (CLI)::
     python scripts/common/metadata_observer.py collect-freshness --backend local ...
     python scripts/common/metadata_observer.py record-signals --backend local ...
     python scripts/common/metadata_observer.py seed-catalog --backend local
+    python scripts/common/metadata_observer.py import-run-inputs --manifest <inputs.json>
 
 Redshift credentials come from the environment: ``RS_HOST``, ``RS_USER``, and
 either ``RS_PASSWORD`` or ``RS_SECRET_ARN`` (a Secrets Manager secret resolved
@@ -107,6 +108,24 @@ CREATE TABLE IF NOT EXISTS meta.pipeline_run (
     collector_version VARCHAR,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS meta.pipeline_run_input (
+    execution_id VARCHAR NOT NULL,
+    input_role VARCHAR NOT NULL,
+    logical_run_id VARCHAR NOT NULL,
+    logical_date TIMESTAMP NOT NULL,
+    run_mode VARCHAR NOT NULL,
+    replay_of_execution_id VARCHAR,
+    dataset_fqn VARCHAR NOT NULL,
+    dataset_identity VARCHAR NOT NULL,
+    version_type VARCHAR NOT NULL,
+    version_id VARCHAR,
+    snapshot_committed_at TIMESTAMP,
+    pinned_at TIMESTAMP NOT NULL,
+    retention_until TIMESTAMP,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (execution_id, input_role)
 );
 
 CREATE TABLE IF NOT EXISTS meta.table_freshness (
@@ -402,6 +421,108 @@ def open_analytics_reader(backend: str, args: argparse.Namespace) -> Any:
         user=args.rs_user or os.environ["RS_USER"],
         password=resolve_rs_password(),
     )
+
+
+def _input_manifest_text(
+    obj: dict[str, Any], key: str, *, nullable: bool = False
+) -> str | None:
+    if key not in obj:
+        raise ValueError(f"Input manifest is missing {key}")
+    value = obj[key]
+    if value is None and nullable:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Input manifest {key} must be a nonempty string")
+    return value
+
+
+def _input_manifest_timestamp(
+    obj: dict[str, Any], key: str, *, nullable: bool = False, allow_date: bool = False
+) -> datetime | None:
+    value = _input_manifest_text(obj, key, nullable=nullable)
+    if value is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(f"Input manifest {key} must be an ISO timestamp") from exc
+    if allow_date and value == parsed.date().isoformat():
+        return parsed
+    if parsed.utcoffset() != timedelta(0):
+        raise ValueError(f"Input manifest {key} must be a UTC timestamp")
+    return parsed.replace(tzinfo=None)
+
+
+def import_pipeline_run_inputs(writer: MetadataWriter, *, manifest_path: Path) -> int:
+    """Project a local v1 attempt manifest into DuckDB, keeping first writes."""
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or type(manifest.get("schema_version")) is not int:
+        raise ValueError("Input manifest requires integer schema_version 1")
+    if manifest["schema_version"] != 1:
+        raise ValueError(f"Unsupported input manifest schema_version {manifest['schema_version']}")
+    inputs = manifest.get("inputs")
+    if not isinstance(inputs, list):
+        raise ValueError("Input manifest requires an inputs list")
+
+    execution_id = _input_manifest_text(manifest, "execution_id")
+    attempt = (
+        _input_manifest_text(manifest, "logical_run_id"),
+        _input_manifest_timestamp(manifest, "logical_date", allow_date=True),
+        _input_manifest_text(manifest, "run_mode"),
+        _input_manifest_text(manifest, "replay_of_execution_id", nullable=True),
+    )
+    by_role: dict[str | None, tuple[Any, ...]] = {}
+    for row in inputs:
+        if not isinstance(row, dict):
+            raise ValueError("Input manifest rows must be objects")
+        role = _input_manifest_text(row, "input_role")
+        if role in by_role:
+            raise ValueError(f"Duplicate input_role in input manifest: {role}")
+        version_type = _input_manifest_text(row, "version_type")
+        version_id = _input_manifest_text(row, "version_id", nullable=version_type == "ICEBERG_SNAPSHOT")
+        by_role[role] = (
+            *attempt,
+            _input_manifest_text(row, "dataset_fqn"),
+            _input_manifest_text(row, "dataset_identity"),
+            version_type,
+            version_id,
+            _input_manifest_timestamp(row, "snapshot_committed_at", nullable=True),
+            _input_manifest_timestamp(row, "pinned_at"),
+            _input_manifest_timestamp(row, "retention_until", nullable=True),
+        )
+
+    # Validate all rows before writing. There is intentionally no dependency
+    # on meta.pipeline_run: each metadata projection can be missing independently.
+    columns = (
+        "logical_run_id, logical_date, run_mode, replay_of_execution_id, dataset_fqn, "
+        "dataset_identity, version_type, version_id, snapshot_committed_at, pinned_at, retention_until"
+    )
+    written = 0
+    for role, values in by_role.items():
+        inserted = writer.fetchone(
+            f"""
+            INSERT INTO meta.pipeline_run_input (execution_id, input_role, {columns})
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (execution_id, input_role) DO NOTHING
+            RETURNING input_role
+            """,
+            (execution_id, role, *values),
+        )
+        if inserted is not None:
+            written += 1
+            continue
+        existing = writer.fetchone(
+            f"SELECT {columns} FROM meta.pipeline_run_input "
+            "WHERE execution_id = ? AND input_role = ?",
+            (execution_id, role),
+        )
+        if existing != values:
+            log.warning(
+                "Input projection conflicts for execution_id=%s input_role=%s; keeping existing row",
+                execution_id,
+                role,
+            )
+    return written
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -1278,6 +1399,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_seed = sub.add_parser("seed-catalog", help="Upsert YAML catalogs")
     _add_backend_args(p_seed)
 
+    p_inputs = sub.add_parser("import-run-inputs", help="Project a local v1 attempt inputs.json")
+    p_inputs.add_argument("--backend", choices=("local",), default="local")
+    p_inputs.add_argument("--metadata-duckdb", type=Path, default=_DEFAULT_METADATA_DUCKDB)
+    p_inputs.add_argument("--manifest", type=Path, required=True)
+
     p_start = sub.add_parser("start-run", help="Insert RUNNING pipeline_run row")
     _add_backend_args(p_start)
     p_start.add_argument("--execution-id", required=True)
@@ -1350,6 +1476,10 @@ def main(argv: list[str] | None = None) -> int:
             if args.command == "seed-catalog":
                 seed_catalogs(writer, args.catalog_dir)
                 print("Catalog seed complete")
+                return 0
+            if args.command == "import-run-inputs":
+                n = import_pipeline_run_inputs(writer, manifest_path=args.manifest)
+                print(f"Recorded {n} pipeline run input rows from {args.manifest}")
                 return 0
             if args.command == "start-run":
                 start_pipeline_run(

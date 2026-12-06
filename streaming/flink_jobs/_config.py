@@ -54,26 +54,28 @@ def iceberg_catalog_sql(
     warehouse: str,
     catalog_impl: str = "",
     io_impl: str = "",
+    *,
+    catalog_type: str = "hadoop",
 ) -> str:
     """Flink ``CREATE CATALOG`` for one Iceberg warehouse.
 
-    An empty ``catalog_impl`` is the local Hadoop catalog. Cloud sets it to
-    ``org.apache.iceberg.aws.glue.GlueCatalog`` so each commit lands in Glue,
-    which is what Redshift reads. ``io_impl`` is the S3 file IO for that path.
+    Local defaults to Hadoop. Cloud can opt in to a custom catalog such as
+    ``org.apache.iceberg.aws.glue.GlueCatalog`` with S3 file IO.
     """
+    options = {"type": "iceberg"}
     if catalog_impl:
-        io_line = f"\n  'io-impl' = '{io_impl}'," if io_impl else ""
-        body = (
-            "  'type' = 'iceberg',\n"
-            f"  'catalog-impl' = '{catalog_impl}',{io_line}\n"
-            f"  'warehouse' = '{warehouse}'"
-        )
+        options["catalog-impl"] = catalog_impl
+        if io_impl:
+            options["io-impl"] = io_impl
     else:
-        body = (
-            "  'type' = 'iceberg',\n"
-            "  'catalog-type' = 'hadoop',\n"
-            f"  'warehouse' = '{warehouse}'"
-        )
+        options["catalog-type"] = catalog_type
+    options["warehouse"] = warehouse
+
+    def option_sql(key: str, value: str) -> str:
+        escaped = value.replace("'", "''")
+        return f"  '{key}' = '{escaped}'"
+
+    body = ",\n".join(option_sql(key, value) for key, value in options.items())
     return f"CREATE CATALOG {name} WITH (\n{body}\n)"
 
 

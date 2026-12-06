@@ -205,7 +205,12 @@ Raw `*_records` retain binary keys/values, malformed payloads, nulls and repeate
 deliveries plus Kafka coordinates. No validation, deduplication or event-time
 watermark applies before landing. Legacy `bronze.*_events` is filtered history.
 
-Retention: 90 days Standard, 1yr IA, 3yr+ Glacier via Intelligent-Tiering.
+Bronze partitions use UTC ingestion date, not business date. Flink checkpoints
+track processing progress; Iceberg snapshots identify committed table versions.
+Spark records the exact input versions and inventory coverage before writing
+outputs. See [ADR-019](docs/decisions/ADR-019-bronze-input-lineage.md).
+Snapshot retention is separate from raw-event retention. Cloud Bronze uses
+HadoopCatalog pending a coordinated and verified Glue cutover.
 
 
 
@@ -228,8 +233,9 @@ Only verified account-to-loyalty logins merge customers; devices never do
 Spark pins Bronze snapshots and rebuilds `silver.clickstream_events` and
 `silver.inventory_events`, plus quarantine/duplicate audits, before identity.
 dbt/GE consume canonical Silver exports from `consumer_current` through
-atomically replaced manifests, never Iceberg data-file globs; the same applies
-to the Flink `silver.inventory_hourly` speed layer. See [ADR-011](docs/decisions/ADR-011-replayable-bronze.md) and
+atomically replaced per-table manifests, never Iceberg data-file globs. Flink's
+`silver.inventory_hourly` speed layer uses Glue Iceberg directly.
+See [ADR-011](docs/decisions/ADR-011-replayable-bronze.md) and
 [cloud rollout/replay](docs/runbooks/bronze-replay.md). The independent live
 inventory aggregate and historical Gold require separate audited backfills.
 
@@ -241,7 +247,8 @@ via Spectrum over S3). Finance on **daily** batch; Customer 360 on **hourly** ba
 Gold marts ship with Write-Audit-Publish ([ADR-009](docs/decisions/ADR-009-write-audit-publish.md)):
 live Gold is cloned into `finance_pending` / `marketing_pending` /
 `summary_pending`, dbt rebuilds tables there, dbt tests audit the pending
-copies, and an atomic rename promotes the DAG-owned set to live only on success.
+copies, and one transaction promotes the DAG-owned set and records a receipt
+in `control.dataset_publication_history`.
 `marketing.dim_product` is catalog-owned; warehouse facts join the live table
 as of each row's business date ([ADR-016](docs/decisions/ADR-016-scd2-as-of-product-joins.md)).
 A failing run never touches the tables consumers read.

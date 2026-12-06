@@ -20,8 +20,8 @@ This is a code migration, not proof that an existing deployment has raw history.
    `bronze.*_records` tables; wait for a successful Iceberg checkpoint commit.
    Confirm offset coverage against Kafka's earliest/end offsets. Kafka retention
    already lost is not recoverable from old filtered tables.
-4. Package `canonical_events.py,event_contract.py,graph_logic.py` with the Spark
-   job (`--py-files` is wired in Compose, deploy script and marketing DAG).
+4. Package the Spark Python modules listed in `spark_steps.PY_FILES`;
+   the deploy wrapper stages the same modules.
    Run Spark; require reconciliation counts and successful identity exports.
 5. Cloud: regenerate/apply the Silver Spectrum DDL using the normal bootstrap
    procedure. New `silver.*_events` locations use `consumer_current`, not Iceberg
@@ -46,27 +46,45 @@ Local sequence (Docker must be running):
 
 ## Replay without Kafka
 
-Stop concurrent Spark writers and pause consumers, including the catalog DAG.
-Keep Bronze tables and files intact. The Spark job reads committed Iceberg
-snapshots, not Kafka and not globbed Bronze data files. Rerunning `-Task spark`
-rebuilds canonical events plus identity from the current Bronze snapshot.
+Scheduled processing records a single committed input per stream in
+`<silver-warehouse>/execution_registry/run=<id>/inputs.json`. The manifest
+includes the table UUID, snapshot and commit time, original coverage bounds,
+logical date, runtime, and any POS extract manifest and object versions.
+The S3 writer uses conditional creation; verify the EMR boto3/botocore
+supports `PutObject(IfNoneMatch="*")` and the job role can read/write the
+registry prefix before deploying. It never falls back to overwrite.
 
-For events only, submit the same deployed Spark job and runtime packages with:
+An isolated filesystem replay can use a retained S3 attempt registry and
+its input catalog when the local Spark process has the necessary S3 and
+catalog access. This path is not a scheduled MWAA or YARN operation:
 
 ```text
-spark-submit --packages org.apache.iceberg:iceberg-spark-runtime-3.4_2.12:1.4.3 \
-  --py-files graph_logic.py,canonical_events.py,event_contract.py \
+spark-submit --master 'local[2]' --packages org.apache.iceberg:iceberg-spark-runtime-3.4_2.12:1.4.3 \
+  --py-files graph_logic.py,canonical_events.py,consumer_exports.py,event_contract.py,kafka_frontier.py,pos_loyalty.py,execution_manifest.py,replay_inputs.py,snapshot_lineage.py \
   identity_resolution_job.py \
+  --run-mode replay --replay-of-execution-id <attempt-id> \
+  --execution-registry <registry-uri> \
   --bronze-warehouse <bronze-warehouse-uri> \
-  --silver-warehouse <silver-warehouse-uri> --canonical-only
+  --silver-warehouse file:///isolated/silver
 ```
 
 The example assumes the job directory is the working directory; supply full
-paths otherwise. Cloud submissions need the same S3 filesystem/auth configuration
-as normal EMR jobs. Preserve Spark logs containing each `bronze_snapshot_id` and
-reconciliation counts. A fixed historical snapshot/isolated output override is
-not exposed by this CLI: current committed snapshots are pinned per stream.
-Do not expire those snapshots during a long replay.
+paths otherwise. Use the same S3 filesystem and authentication configuration
+as the source deployment. A historical identity run also needs GraphFrames
+and the exact recorded extract file versions. Outputs go under the separate
+`historical_runs/run=<new-id>` directory. A missing or replaced input
+fails; the job never uses today's Kafka offsets for replay. `completed.json`
+records output versions and any original comparison, not a Gold receipt.
+After WAP, check `control.dataset_publication_history` for transactional
+evidence before rerunning a publish with a lost response. Spectrum manifests
+remain per-table and are not an atomic Silver release.
+
+`full_rebuild` can select an explicit snapshot or ref; `restate` reads the
+latest committed ledger and identifies entities in an explicit business-date
+range, including late arrivals from later ingestion partitions. Both produce
+isolated Silver candidates. Maintenance is inspection-only on AWS pending
+the [Glue cutover rehearsal](iceberg-glue-migration.md). Recording an ID
+does not protect a snapshot from expiration.
 
 Use Iceberg-aware Spark SQL to inspect:
 

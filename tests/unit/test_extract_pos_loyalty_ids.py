@@ -299,9 +299,29 @@ def test_identity_job_pins_the_manifest_before_it_writes() -> None:
     assert "pos-parquet-path" not in src
     assert "rglob" not in src
     assert "missing_loyalty_message" not in src
-    assert main.index("pin_loyalty(") < main.index("promote_events(")
+    assert main.index("pin_loyalty(") < main.index("_run(")
     assert "require_committed_coverage" in src
+    assert "extract_file_versions" in src
     assert "getFileStatus" in src
+
+
+def test_extract_file_versions_detect_replacements(tmp_path):
+    from spark.identity_resolution.pos_loyalty import extract_file_versions
+
+    relative = "run=first/dt=2026-11-25/part.parquet"
+    local = tmp_path / relative
+    local.parent.mkdir(parents=True)
+    local.write_bytes(b"first")
+    manifest = {"files": [{"relative_path": relative}]}
+    old_local = extract_file_versions(str(tmp_path), manifest)
+    local.write_bytes(b"new")
+    assert extract_file_versions(str(tmp_path), manifest) != old_local
+    client = _FakeS3()
+    key = f"loyalty/{relative}"
+    client.objects["bronze", key] = b"first"
+    first = extract_file_versions("s3://bronze/loyalty", manifest, client)
+    client.versions["bronze", key] = "2"
+    assert extract_file_versions("s3://bronze/loyalty", manifest, client) != first
 
 def test_local_delivery_rejects_a_same_date_replacement(tmp_path: Path) -> None:
     sales, returns, loyalty = (tmp_path / n for n in ("sales", "returns", "loyalty"))
