@@ -47,6 +47,8 @@ flowchart LR
   DBT --> FIN["Finance<br/>fact_sales"]
   DBT --> OPS["Store ops<br/>fact_inventory_snapshot"]
   DBT --> MKT["Marketing<br/>Customer 360"]
+  FIN --> LOYALTY["Finance WAP<br/>daily loyalty purchases + refunds"]
+  LOYALTY --> MKT
   FIN --> DASH["Dashboard / BI"]
   OPS --> DASH
   MKT --> DASH
@@ -62,12 +64,15 @@ flowchart LR
    customers; their sign-ins are kept as device-session associations. dbt
    builds one session per session instance and attributes it to a customer
    only when exactly one account signed in; other sessions stay anonymous.
-   Consent comes only from explicit statements, and RFM value only from
-   confirmed POS sales.
+   Consent comes from explicit statements. The hourly Customer 360 run maps the
+   latest published daily loyalty financial activity to the current identity
+   graph before scoring RFM.
 4. **Model and publish.** dbt builds Kimball star-schema marts into a staging
    copy, runs data-quality checks, and only then swaps them live
    (Write-Audit-Publish), so dashboards never see a half-built table.
-5. **Serve.** Streamlit and BI tools read the published marts.
+5. **Serve.** Streamlit and BI tools read the published marts. Customer 360
+   carries separate pre-refund sales, recognized refunds and refund-adjusted
+   historical spend with the daily finance release and coverage date.
 
 Airflow schedules the batch, identity, modelling and quality steps and manages
 the Flink jobs; Terraform defines all the AWS infrastructure.
@@ -118,7 +123,10 @@ simulators. Details in the [evidence ledger](./docs/evidence/README.md).
 | Daily product catalog refresh | Attributes change rarely; finance waits for the publish and warns instead of failing | [ADR-014](./docs/decisions/ADR-014-catalog-refresh-frequency.md) |
 | Voids versus returns | A void cancels a line or a whole transaction and stays for audit; a return is a separate refund record | [ADR-015](./docs/decisions/ADR-015-pos-voids-and-returns.md) |
 | As-of product joins | Facts take the product version valid on their business date, and re-key a day on their own when the catalog history changes | [ADR-016](./docs/decisions/ADR-016-scd2-as-of-product-joins.md) |
+| Published loyalty finance | Date-and-loyalty purchase and refund totals publish with the finance facts. Hourly RFM reads that committed release | [ADR-018](./docs/decisions/ADR-018-loyalty-finance-publication.md) |
 | Hourly inventory snapshot | DuckDB and Redshift read Flink's committed `silver.inventory_hourly`; Spark no longer copies it | [ADR-017](./docs/decisions/ADR-017-hourly-iceberg-read.md) |
+
+See the [loyalty finance contracts and worked example](./docs/data-model/loyalty-finance.md).
 
 All decisions: [docs/decisions](./docs/decisions/). Cost figures in
 [ADR-004](./docs/decisions/ADR-004-cost-model.md) are planning scenarios, not

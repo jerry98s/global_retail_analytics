@@ -411,7 +411,7 @@ print(json.dumps(quality_selection('$Scope')))
 "@
     if ($LASTEXITCODE -ne 0) { throw "Could not resolve the dbt selection for $Scope" }
     $parsed = $spec | ConvertFrom-Json
-    $testArgs = @('--select', [string]$parsed.select)
+    $testArgs = @('--select', [string]$parsed.select, '--indirect-selection', 'buildable')
     $exclude = @($parsed.exclude) | Where-Object { $_ }
     if ($exclude) { $testArgs += @('--exclude') + $exclude }
     return $testArgs
@@ -455,16 +455,24 @@ except ValueError as exc:
 }
 
 function Invoke-PosLoyaltyExtractLocal {
-    param([Parameter(Mandatory = $true)][string[]]$Dates)
-    Invoke-ProjectPython -m ingestion.batch.extract_pos_loyalty_ids `
-        --pos-dir (Join-Path $IcebergHostDir 'bronze\pos_transactions') `
-        --output-dir (Join-Path $IcebergHostDir 'bronze\pos_loyalty_ids') `
-        --dates ($Dates -join ',')
+    param([Parameter(Mandatory = $true)][string[]]$Dates, [string]$SalesDigest)
+    $extractArgs = @(
+        '-m', 'ingestion.batch.extract_pos_loyalty_ids',
+        '--pos-dir', (Join-Path $IcebergHostDir 'bronze\pos_transactions'),
+        '--returns-dir', (Join-Path $IcebergHostDir 'bronze\pos_returns'),
+        '--output-dir', (Join-Path $IcebergHostDir 'bronze\pos_loyalty_ids'),
+        '--dates', ($Dates -join ',')
+    )
+    if ($SalesDigest) {
+        $extractArgs += @('--expected-sales-digest', $SalesDigest)
+    }
+    Invoke-ProjectPython @extractArgs
 }
 
 function Invoke-PosParquetLocal {
     $dates = @(Get-PosPartitionDates)
     $outDir = Join-Path $IcebergHostDir 'bronze\pos_transactions'
+    $salesDigest = ''
     if (Test-PosRestatement) {
         Write-Host "Restatement $RestateFrom..$RestateTo`: keeping POS files on disk (no generator)." -ForegroundColor Yellow
     } else {
@@ -473,12 +481,14 @@ function Invoke-PosParquetLocal {
             --date $txnDate `
             --output-dir $outDir `
             --transaction-count $PosTransactionCount
+        $salesDigest = Invoke-ProjectPython -m spark.identity_resolution.pos_loyalty `
+            --sales $outDir --print-sales-digest
         Invoke-ProjectPython -m ingestion.batch.generate_pos_returns_parquet `
             --date $txnDate `
             --pos-dir $outDir `
             --output-dir (Join-Path $IcebergHostDir 'bronze\pos_returns')
     }
-    Invoke-PosLoyaltyExtractLocal -Dates $dates
+    Invoke-PosLoyaltyExtractLocal -Dates $dates -SalesDigest $salesDigest
 }
 
 function Invoke-LoadDuckdb {
@@ -489,9 +499,10 @@ function Invoke-LoadDuckdb {
         $restateArgs = @('--restate-from', $RestateFrom, '--restate-to', $RestateTo)
     }
     $loadArgs = @(
-        'scripts/local/load_iceberg_to_duckdb.py',
+        '-m', 'scripts.local.load_iceberg_to_duckdb',
         '--iceberg-dir', $IcebergHostDir,
-        '--duckdb', (Join-Path $DbtDir 'local_retail.duckdb')
+        '--duckdb', (Join-Path $DbtDir 'local_retail.duckdb'),
+        '--require-pos-publication'
     ) + $restateArgs
     Invoke-ProjectPython @loadArgs
 }
@@ -606,14 +617,50 @@ try:
 finally:
     con.close()
 "@
+    $servingModels = switch ($Scope) {
+        "finance" { 'inventory_current_position' }
+        "marketing" { 'customer_360_view'; 'customer_360_serving' }
+    }
+    if ($Scope -eq "all") { $servingModels = $WapServingModels }
+    if (-not $servingModels) { return }
     Push-Location $DbtDir
     try {
         Invoke-ProjectDbt (@(
             'build', '--profiles-dir', '.', '--target', 'local', '--select'
-        ) + $WapServingModels)
+        ) + $servingModels)
     }
     finally {
         Pop-Location
+    }
+}
+
+# The finance release is now live when the marketing candidate is refreshed.
+# Other marketing candidates are already in pending from -Task dbt.
+function Invoke-AuditAndPublishLocal {
+    param([string]$Scope, [string]$ExecutionId)
+    Ensure-LocalDbtProfile
+    $scopes = if ($Scope -eq "all") { @('finance', 'marketing', 'catalog') } else { @($Scope) }
+    foreach ($publishScope in $scopes) {
+        Push-Location $DbtDir
+        try {
+            $vars = Get-PendingDbtVars
+            if ($publishScope -eq "marketing") {
+                Invoke-ProjectDbt @(
+                    'run', '--profiles-dir', '.', '--target', 'local', '--vars', $vars,
+                    '--select', 'int_customer_financial_activity', 'int_rfm_scoring',
+                    'dim_customer', 'customer_segments'
+                ) -ExecutionId $ExecutionId
+            }
+            $testArgs = @('test', '--profiles-dir', '.', '--target', 'local', '--vars', $vars)
+            $testArgs += Get-ScopeTestArgs -Scope $publishScope
+            Invoke-ProjectDbt $testArgs -ExecutionId $ExecutionId
+        }
+        finally {
+            Pop-Location
+        }
+        Invoke-RowCountGateLocal -Scope $publishScope
+        Invoke-WapPublishLocal -Scope $publishScope
+        Save-RowCountBaselineLocal
     }
 }
 
@@ -894,33 +941,8 @@ try {
             $pipelineError = ""
             try {
                 Start-LocalPipelineRun -ExecutionId $execId -Pipeline "local_quality"
-                Invoke-Step "Running dbt tests (pending, scope $Scope)" {
-                    Ensure-LocalDbtProfile
-                    Push-Location $DbtDir
-                    try {
-                        $testArgs = @(
-                            'test', '--profiles-dir', '.', '--target', 'local',
-                            '--vars', (Get-PendingDbtVars)
-                        )
-                        if ($Scope -eq "all") {
-                            $testArgs += @('--exclude') + $WapServingModels
-                        } else {
-                            $testArgs += Get-ScopeTestArgs -Scope $Scope
-                        }
-                        Invoke-ProjectDbt $testArgs -ExecutionId $execId
-                    }
-                    finally {
-                        Pop-Location
-                    }
-                }
-                Invoke-Step "Row-count gate (pending Gold vs baseline, scope $Scope)" {
-                    Invoke-RowCountGateLocal -Scope $Scope
-                }
-                Invoke-Step "WAP publish pending Gold -> live (scope $Scope)" {
-                    Invoke-WapPublishLocal -Scope $Scope
-                }
-                Invoke-Step "Saving row-count baseline (post-publish)" {
-                    Save-RowCountBaselineLocal
+                Invoke-Step "Audit and publish pending Gold (scope $Scope)" {
+                    Invoke-AuditAndPublishLocal -Scope $Scope -ExecutionId $execId
                 }
                 # Mirrors the cloud quality_hourly_ge_checkpoint DAG: Silver
                 # event contract checks. Gold is gated by the dbt tests above.
@@ -969,30 +991,9 @@ try {
                         Invoke-DbtSeeds -ExecutionId $execId
                     }
                 }
-                Invoke-Step "Running dbt tests (pending)" {
-                    Ensure-LocalDbtProfile
-                    Push-Location $DbtDir
-                    try {
-                        Invoke-ProjectDbt (@(
-                            'test', '--profiles-dir', '.', '--target', 'local',
-                            '--vars', (Get-PendingDbtVars), '--exclude'
-                        ) + $WapServingModels) -ExecutionId $execId
-                    }
-                    finally {
-                        Pop-Location
-                    }
+                Invoke-Step "Audit and publish each Gold scope" {
+                    Invoke-AuditAndPublishLocal -Scope "all" -ExecutionId $execId
                 }
-                Invoke-Step "Row-count gate (pending Gold vs baseline)" {
-                    Invoke-RowCountGateLocal
-                }
-                Invoke-Step "WAP publish pending Gold -> live" {
-                    Invoke-WapPublishLocal
-                }
-                Invoke-Step "Saving row-count baseline (post-publish)" {
-                    Save-RowCountBaselineLocal
-                }
-                # Mirrors the cloud quality_hourly_ge_checkpoint DAG: Silver
-                # event contract checks. Gold is gated by the dbt tests above.
                 Invoke-Step "Running Great Expectations Silver event checks (DuckDB)" {
                     Invoke-ProjectPython scripts/local/run_ge_local.py `
                         --duckdb (Join-Path $DbtDir 'local_retail.duckdb') `

@@ -215,7 +215,13 @@ jobs:
         run: >
           dbt run --profiles-dir . --target local --full-refresh
           --select +identity_graph int_identity_shared_devices int_session_reconstruction
-          +fact_sales +fact_returns +fact_inventory_snapshot int_inventory_cutoff int_inventory_hourly inventory_publication
+          +loyalty_purchase_daily +loyalty_refunds_daily +pos_financial_publication
+          +fact_inventory_snapshot int_inventory_cutoff int_inventory_hourly inventory_publication
+
+      - name: dbt run Customer 360 against the fixture finance release
+        run: >
+          dbt run --profiles-dir . --target local
+          --select +dim_customer
 
       - name: dbt test identity graph chain and every unit test
         # cautious: skip data tests that also depend on models this job doesn't
@@ -240,6 +246,10 @@ jobs:
         # Own profile and DuckDB file in a pytest temporary directory.
         working-directory: ${{ github.workspace }}
         run: pytest tests/integration/verify_inventory_lambda.py -v -m integration_duckdb
+
+      - name: customer finance release and identity merge through WAP
+        working-directory: ${{ github.workspace }}
+        run: pytest tests/integration/verify_customer_finance_publication.py -v -m integration_duckdb
 
   shell:
     name: shellcheck

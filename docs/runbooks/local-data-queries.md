@@ -16,10 +16,12 @@ Local default path reuses Flink Iceberg Parquet for dbt:
 | `bronze.pos_returns` | `generate_pos_returns_parquet` from the POS files, same `-Task pos-parquet` run | `.local/iceberg/bronze/pos_returns/` |
 | `finance.dim_date` / `dim_store` | No stream | **dbt seeds only** |
 
-The same `-Task pos-parquet` run commits `.local/iceberg/bronze/pos_loyalty_ids/manifest`,
-one distinct loyalty-id file per POS date under `run=<id>/`. The Spark identity
-job reads that manifest. A POS date it does not cover fails the job before any
-identity write. dbt still reads `bronze.pos_transactions` for the finance facts.
+The same `-Task pos-parquet` run commits
+`.local/iceberg/bronze/pos_loyalty_ids/manifest` with the sales and returns
+file hashes and the immutable loyalty file list. After changing a POS
+delivery, run this task with the corrected dates as a restatement before
+running Spark or dbt. The first run with this format indexes existing sales
+partitions alongside the requested dates.
 
 ```powershell
 .\scripts\local\run_local_stack.ps1 -Task up
@@ -214,6 +216,59 @@ for t in [
 print(con.execute('select * from summary.sales_daily_store limit 5').fetchdf())
 "@
 ```
+
+## Finance release and Customer 360
+
+Run the POS delivery, Spark, dbt and quality steps in the order above. The
+existing Finance WAP gate publishes both daily loyalty tables and
+`control.pos_financial_publication` with the source facts. Query the live
+relations to inspect what the next Marketing run can use.
+
+`-Task dbt` builds pending models. Its Marketing candidate reads the latest
+live Finance release, with finance activity unavailable on a cold start.
+Default `-Task quality` and `-Task all` audit and publish Finance, refresh and
+publish Marketing against that committed release, then audit and publish
+catalog. Scoped Marketing quality refreshes its financial models from the latest
+Finance release. Replay builds pending candidates and keeps live finance intact.
+
+```powershell
+.\.venv\Scripts\python.exe -c @"
+import duckdb
+con = duckdb.connect('transformation/dbt_project/local_retail.duckdb', read_only=True)
+print(con.sql('''
+    select finance_release_id, source_delivery_id, published_at,
+           coverage_through_date_key, last_purchase_date_key
+    from control.pos_financial_publication
+''').fetchall())
+for table in ('loyalty_purchase_daily', 'loyalty_refunds_daily'):
+    print(con.sql(f'select * from finance.{table} order by date_key, loyalty_id limit 5').fetchall())
+"@
+```
+
+| Observation | Meaning and action |
+|---|---|
+| No finance control row yet | Bootstrap Finance and complete its first audited publish. An hourly run can still resolve identity, with financial attribution unavailable |
+| Finance control row remains on an older version | The latest committed release is still usable. Compare its `published_at` and `coverage_through_date_key` with the expected daily delivery, then consult the failed execution or data checks |
+| Expected sales or return partition is absent | Recover the delivery. A deliberately empty partition is a delivered zero-row Parquet file. For a corrected date with no sales, also pass the date using `-RestateEmptyDates` |
+| The committed extract is missing or fails integrity checks | Recover the listed immutable file from the original committed version or publish a validated replacement from the source delivery. A candidate extract in a run directory is not ready until the manifest points to it |
+| The latest profile carries an older finance release than the live control row | The current profile reflects the Finance release captured by its hourly run. Compare the release IDs after the next successful Marketing publication |
+
+For a corrected delivery, run the three steps below with the same date range
+and pass `-RestateEmptyDates` when needed. Run Spark after `pos-parquet` when the
+correction changes loyalty IDs. The finance build also reprocesses any affected
+later refunds, including corrections made to the original sale.
+
+```powershell
+.\scripts\local\run_local_stack.ps1 -Task pos-parquet -RestateFrom 2026-11-20 -RestateTo 2026-11-20
+.\scripts\local\run_local_stack.ps1 -Task dbt -RestateFrom 2026-11-20 -RestateTo 2026-11-20
+.\scripts\local\run_local_stack.ps1 -Task quality -Scope finance -RestateFrom 2026-11-20 -RestateTo 2026-11-20
+```
+
+The table freshness observer uses the control row's publication time for the
+daily release SLA, with a 28-hour threshold that includes warehouse scheduling
+and catalog wait time. It also records the covered business date. A refund
+table can legitimately have no recent activity. Review the finance release
+before treating a gap in refund dates as a stale pipeline.
 
 ## Metadata database (local)
 

@@ -14,13 +14,19 @@ unit_tests:
           - {identifier_type: loyalty_id, identifier_value: L3, customer_key: 300}
       - input: ref('int_rfm_scoring')
         rows:
-          - {customer_key: 100, recency_days: 3, frequency_orders: 2, monetary_value: 1200, rfm_segment: loyal}
+          - {customer_key: 100, recency_days: 3, frequency_orders: 2, monetary_value: 1200, rfm_segment: loyal, sales_before_refunds: 1200, recognized_refund_amount: 100, refund_adjusted_spend: 1100, purchase_frequency: 2, last_purchase_date: "2026-11-04"}
+      - input: ref('int_customer_financial_activity')
+        format: sql
+        rows: |
+          select 'anonymous' as attribution_status, 'finance-v1' as finance_release_id,
+                 20261107 as finance_coverage_through_date_key,
+                 timestamp '2026-11-08 01:00:00' as finance_published_at
       - input: ref('int_customer_consent')
         format: sql
         rows: |
           select 100 as customer_key, false as marketing_consent, true as analytics_consent
     expect:
       rows:
-        - {customer_key: 100, loyalty_id: L1, loyalty_tier: gold, rfm_segment: loyal, total_lifetime_value: 1200, marketing_consent: false, analytics_consent: true}
-        - {customer_key: 200, loyalty_id: null, loyalty_tier: standard, rfm_segment: general, total_lifetime_value: 0, marketing_consent: false, analytics_consent: false}
-        - {customer_key: 300, loyalty_id: L3, loyalty_tier: standard, rfm_segment: general, total_lifetime_value: 0, marketing_consent: false, analytics_consent: false}
+        - {customer_key: 100, loyalty_id: L1, loyalty_tier: gold, rfm_segment: loyal, total_lifetime_value: 1200, sales_before_refunds: 1200, recognized_refund_amount: 100, refund_adjusted_spend: 1100, finance_release_id: finance-v1, marketing_consent: false, analytics_consent: true}
+        - {customer_key: 200, loyalty_id: null, loyalty_tier: standard, rfm_segment: general, total_lifetime_value: 0, sales_before_refunds: 0, recognized_refund_amount: 0, refund_adjusted_spend: 0, finance_release_id: finance-v1, marketing_consent: false, analytics_consent: false}
+        - {customer_key: 300, loyalty_id: L3, loyalty_tier: standard, rfm_segment: general, total_lifetime_value: 0, sales_before_refunds: 0, recognized_refund_amount: 0, refund_adjusted_spend: 0, finance_release_id: finance-v1, marketing_consent: false, analytics_consent: false}

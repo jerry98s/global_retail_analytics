@@ -19,6 +19,14 @@ select
     rfm_segment,
     churn_risk_score,
     total_lifetime_value,
+    sales_before_refunds,
+    recognized_refund_amount,
+    refund_adjusted_spend,
+    purchase_frequency,
+    last_purchase_date,
+    finance_release_id,
+    finance_coverage_through_date_key,
+    finance_published_at,
     count(session_id) as session_count,
     sum(case when converted then 1 else 0 end) as converted_session_count,
     max(session_date_key) as last_session_date_key
@@ -29,4 +37,12 @@ group by
     loyalty_tier,
     rfm_segment,
     churn_risk_score,
-    total_lifetime_value
+    total_lifetime_value,
+    sales_before_refunds,
+    recognized_refund_amount,
+    refund_adjusted_spend,
+    purchase_frequency,
+    last_purchase_date,
+    finance_release_id,
+    finance_coverage_through_date_key,
+    finance_published_at

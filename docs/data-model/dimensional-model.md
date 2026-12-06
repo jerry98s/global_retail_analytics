@@ -12,7 +12,11 @@ This project uses a three-source Kimball model with shared conformed dimensions.
 
 - `fact_sales`: one row per `(transaction_id, line_item_number)`
 - `fact_returns`: one row per `(return_id, return_line_number)`, dated and
-  stored at the return; references the original sale line (ADR-015)
+  stored at the return, with `original_loyalty_id` from the original sale line
+  (ADR-015 and ADR-018)
+- `loyalty_purchase_daily` and `loyalty_refunds_daily`: one row per
+  `(date_key, loyalty_id)`, owned and published by Finance. See the
+  [dataset contracts and sample records](./loyalty-finance.md)
 - `fact_inventory_snapshot`: hourly observed-position fact, one row per
   `(snapshot_date_key, snapshot_hour, product_id, store_key)` for hours with a
   movement. `qty_delta_hour` is the hour's net movement (additive);
@@ -34,8 +38,9 @@ This project uses a three-source Kimball model with shared conformed dimensions.
 
 ## Identity Resolution Layer
 
-`identity_graph` maps raw identifiers to `customer_key` and is resolved before
-joining clickstream/POS activity into Customer 360 marts.
+`identity_graph` maps raw identifiers to `customer_key`. Customer 360
+reapplies the current mapping to committed daily loyalty financial activity.
+A customer merge changes attribution without rewriting the Finance aggregates.
 
 ## SCD Rules
 

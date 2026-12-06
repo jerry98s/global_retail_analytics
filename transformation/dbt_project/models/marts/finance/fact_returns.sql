@@ -42,13 +42,15 @@
   zero-row returns file means the day has no returns. It also rebuilds every
   later return day holding a return of a sale line in the range, because a
   corrected or voided sale changes that refund's eligibility; those days are
-  reloaded whole so delete+insert keeps their other returns. Outside a
+  reloaded whole so delete+insert keeps their other returns. A pending clone
+  built before original_loyalty_id existed is rebuilt once to backfill it. Outside a
   restatement, an older return day whose stored product_key is not the as-of
   version is reloaded whole too; a table from before product_id existed
   reloads every day once.
 */
 
 {% set restate = pos_restate_range() %}
+{% set has_loyalty = is_incremental() and column_exists(this, 'original_loyalty_id') %}
 {% set window_days = var('pos_return_window_days', 90) %}
 {% set lookback %}
           select cast({{ dateadd_unit(
@@ -60,7 +62,7 @@
 {% endset %}
 
 with
-{% if is_incremental() and restate %}
+{% if has_loyalty and restate %}
 {% set restate_from = "cast('" ~ restate.from_date ~ "' as date)" %}
 {% set restate_to = "cast('" ~ restate.to_date ~ "' as date)" %}
 {% set returns_to = "cast('" ~ restate.returns_to_date ~ "' as date)" %}
@@ -68,7 +70,7 @@ rebuild_days as (
     {{ pos_dependent_return_days(restate, this) }}
 ),
 
-{% elif is_incremental() %}
+{% elif has_loyalty %}
 stale_days as (
     select distinct {{ date_from_date_key('t.date_key') }} as stale_date
     from {{ this }} t
@@ -85,7 +87,7 @@ stale_days as (
 returns as (
     select *
     from {{ ref('stg_pos_returns') }}
-    {% if is_incremental() and restate %}
+    {% if has_loyalty and restate %}
       where (
               return_date between {{ restate_from }} and {{ restate_to }}
               and dt between {{ restate_from }} and {{ restate_to }}
@@ -94,7 +96,7 @@ returns as (
               return_date in (select return_date from rebuild_days)
               and dt between {{ restate_from }} and {{ returns_to }}
             )
-    {% elif is_incremental() %}
+    {% elif has_loyalty %}
       where (return_date >= ( {{ lookback }} )
              and dt >= ( {{ lookback }} ))
          or (return_date in (select stale_date from stale_days)
@@ -117,6 +119,7 @@ originals as (
         p.line_item_number,
         p.transaction_date,
         p.product_id,
+        nullif(trim(p.loyalty_id), '') as original_loyalty_id,
         p.is_voided
     from {{ ref('stg_pos_transactions') }} p
     cross join return_window w
@@ -128,6 +131,7 @@ checked as (
     select
         r.*,
         o.transaction_date as original_transaction_date,
+        o.original_loyalty_id,
         case
             when o.transaction_id is null then 'UNKNOWN_SALE'
             when o.product_id <> r.product_id then 'PRODUCT_MISMATCH'
@@ -148,6 +152,7 @@ select
     c.product_id,
     s.store_key,
     {{ date_key_from_date('c.original_transaction_date') }} as original_date_key,
+    c.original_loyalty_id,
     c.return_id,
     c.return_line_number,
     c.original_transaction_id,

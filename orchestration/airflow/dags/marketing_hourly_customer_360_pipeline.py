@@ -27,8 +27,8 @@ the Silver event contract hourly via `quality_hourly_ge_checkpoint`.
 Owns marketing Gold: dim_customer, fact_customer_session, identity_graph,
 customer_360_view, serving.customer_360_serving, plus the live clickstream
 staging and identity/session/RFM/consent intermediates
-(`plugins/dbt_selectors.py`). It reads `stg_pos_transactions`, which the
-warehouse DAG builds. Finance facts remain on warehouse_daily_batch_pipeline;
+(`plugins/dbt_selectors.py`). RFM reads the latest committed loyalty financial aggregates from the
+warehouse DAG. Finance facts remain on warehouse_daily_batch_pipeline;
 dim_product SCD2 + int_product_catalog stay on
 catalog_daily_product_scd2_refresh. Also builds
 `summary.sessions_daily_platform`.
@@ -175,7 +175,7 @@ with DAG(
     dbt_test_pending = BashOperator(
         task_id      = "dbt_customer_360_audit_pending",
         bash_command = dbt_task_bash(
-            f"test --select {SELECT_PENDING} --vars '{VARS_PENDING}'"
+            f"test --indirect-selection buildable --select {SELECT_PENDING} --vars '{VARS_PENDING}'"
         ),
     )
 

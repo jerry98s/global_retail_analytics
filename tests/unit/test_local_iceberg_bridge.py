@@ -112,7 +112,7 @@ class TestLocalIcebergBridge:
     def test_run_local_stack_supports_iceberg_dbt_source(self) -> None:
         ps1 = (_REPO / "scripts/local/run_local_stack.ps1").read_text(encoding="utf-8")
         assert 'ValidateSet("iceberg", "seeds")' in ps1
-        assert "load_iceberg_to_duckdb.py" in ps1
+        assert "scripts.local.load_iceberg_to_duckdb" in ps1
         assert "generate_pos_parquet" in ps1
         assert "'dim_date', 'dim_store'" in ps1 or "dim_date dim_store" in ps1
         all_block = ps1[ps1.find('"all" {') :]
@@ -301,3 +301,41 @@ class TestReturnsDelivery:
         ps1 = (_REPO / "scripts/local/run_local_stack.ps1").read_text(encoding="utf-8")
         loader = ps1.split("function Invoke-LoadDuckdb", 1)[1].split("\n}", 1)[0]
         assert "'--restate-from', $RestateFrom, '--restate-to', $RestateTo" in loader
+
+def test_pos_delivery_change_during_load_preserves_previous_duckdb(tmp_path, monkeypatch):
+    import duckdb
+    import pyarrow as pa
+
+    from ingestion.batch.extract_pos_loyalty_ids import extract_local
+
+    bridge = _bridge()
+    bronze = tmp_path / "bronze"
+    sales = bronze / "pos_transactions"
+    returns = bronze / "pos_returns"
+    loyalty = bronze / "pos_loyalty_ids"
+    day = "2026-11-21"
+    files = [root / "data" / f"dt={day}" / "part.parquet" for root in (sales, returns)]
+    for path in files:
+        path.parent.mkdir(parents=True)
+    pq.write_table(pa.table({"loyalty_id": ["before"]}), files[0])
+    pq.write_table(pa.table({"return_id": pa.array([], type=pa.string())}), files[1])
+    extract_local(sales, [day], loyalty, returns_dir=returns)
+    db = tmp_path / "copy.duckdb"
+    bridge.load_all(tmp_path, db, require_streams=False, require_pos_publication=True)
+
+    pq.write_table(pa.table({"loyalty_id": ["during"]}), files[0])
+    extract_local(sales, [day], loyalty, returns_dir=returns)
+    load_table = bridge._load_table
+
+    def change_returns_after_read(con, schema, table, files_read, **kwargs):
+        count = load_table(con, schema, table, files_read, **kwargs)
+        if table == "pos_returns":
+            pq.write_table(pa.table({"return_id": ["late-change"]}), files[1])
+        return count
+
+    monkeypatch.setattr(bridge, "_load_table", change_returns_after_read)
+    with pytest.raises(ValueError, match="returns changed since delivery"):
+        bridge.load_all(tmp_path, db, require_streams=False, require_pos_publication=True)
+    with duckdb.connect(str(db), read_only=True) as con:
+        assert con.sql("select loyalty_id from bronze.pos_transactions").fetchall() == [("before",)]
+        assert con.sql("select count(*) from bronze.pos_returns").fetchone() == (0,)

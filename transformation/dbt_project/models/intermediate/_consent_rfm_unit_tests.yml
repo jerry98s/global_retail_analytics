@@ -1,44 +1,29 @@
 unit_tests:
-  - name: int_rfm_scoring_scores_five_as_best_from_pos_only
+  - name: int_rfm_scoring_keeps_pre_refund_scores_from_committed_finance
     description: >
-      Customer Li has i transactions of 100 on 2026-11-0i. The voided
-      transaction on 2026-11-09 counts neither as revenue nor as the as-of
-      date, so recency is measured from 2026-11-05. The most recent, most
-      frequent and highest-spending customer scores 5 on every axis.
+      Finance reports five customers with increasing purchase frequency and revenue.
+      The highest spender had a 450 refund and still scores five on monetary.
+      The recency boundary was captured from the same finance release.
     model: int_rfm_scoring
     given:
-      - input: ref('stg_pos_transactions')
-        rows:
-          - {transaction_id: t11, loyalty_id: L1, transaction_date: "2026-11-01", net_revenue: 100, is_voided: false}
-          - {transaction_id: t19, loyalty_id: L1, transaction_date: "2026-11-09", net_revenue: 9999, is_voided: true}
-          - {transaction_id: t21, loyalty_id: L2, transaction_date: "2026-11-02", net_revenue: 100, is_voided: false}
-          - {transaction_id: t22, loyalty_id: L2, transaction_date: "2026-11-02", net_revenue: 100, is_voided: false}
-          - {transaction_id: t31, loyalty_id: L3, transaction_date: "2026-11-03", net_revenue: 100, is_voided: false}
-          - {transaction_id: t32, loyalty_id: L3, transaction_date: "2026-11-03", net_revenue: 100, is_voided: false}
-          - {transaction_id: t33, loyalty_id: L3, transaction_date: "2026-11-03", net_revenue: 100, is_voided: false}
-          - {transaction_id: t41, loyalty_id: L4, transaction_date: "2026-11-04", net_revenue: 100, is_voided: false}
-          - {transaction_id: t42, loyalty_id: L4, transaction_date: "2026-11-04", net_revenue: 100, is_voided: false}
-          - {transaction_id: t43, loyalty_id: L4, transaction_date: "2026-11-04", net_revenue: 100, is_voided: false}
-          - {transaction_id: t44, loyalty_id: L4, transaction_date: "2026-11-04", net_revenue: 100, is_voided: false}
-          - {transaction_id: t51, loyalty_id: L5, transaction_date: "2026-11-05", net_revenue: 100, is_voided: false}
-          - {transaction_id: t52, loyalty_id: L5, transaction_date: "2026-11-05", net_revenue: 100, is_voided: false}
-          - {transaction_id: t53, loyalty_id: L5, transaction_date: "2026-11-05", net_revenue: 100, is_voided: false}
-          - {transaction_id: t54, loyalty_id: L5, transaction_date: "2026-11-05", net_revenue: 100, is_voided: false}
-          - {transaction_id: t55, loyalty_id: L5, transaction_date: "2026-11-05", net_revenue: 100, is_voided: false}
-      - input: ref('int_identity_resolution')
-        rows:
-          - {identifier_type: loyalty_id, identifier_value: L1, customer_key: 1}
-          - {identifier_type: loyalty_id, identifier_value: L2, customer_key: 2}
-          - {identifier_type: loyalty_id, identifier_value: L3, customer_key: 3}
-          - {identifier_type: loyalty_id, identifier_value: L4, customer_key: 4}
-          - {identifier_type: loyalty_id, identifier_value: L5, customer_key: 5}
+      - input: ref('int_customer_financial_activity')
+        format: sql
+        rows: |
+          select 1 as customer_key, 'mapped' as attribution_status, 1 as purchase_frequency,
+                 date '2026-11-01' as last_purchase_date, date '2026-11-05' as finance_last_purchase_date,
+                 100 as sales_before_refunds, 0 as recognized_refund_amount, 100 as refund_adjusted_spend
+          union all select 2, 'mapped', 2, date '2026-11-02', date '2026-11-05', 200, 0, 200
+          union all select 3, 'mapped', 3, date '2026-11-03', date '2026-11-05', 300, 0, 300
+          union all select 4, 'mapped', 4, date '2026-11-04', date '2026-11-05', 400, 0, 400
+          union all select 5, 'mapped', 5, date '2026-11-05', date '2026-11-05', 500, 450, 50
+          union all select null, 'unmapped', 99, date '2026-11-06', date '2026-11-05', 9999, 0, 9999
     expect:
       rows:
-        - {customer_key: 1, recency_days: 4, frequency_orders: 1, monetary_value: 100, r_score: 1, f_score: 1, m_score: 1, rfm_segment: general}
-        - {customer_key: 2, recency_days: 3, frequency_orders: 2, monetary_value: 200, r_score: 2, f_score: 2, m_score: 2, rfm_segment: general}
-        - {customer_key: 3, recency_days: 2, frequency_orders: 3, monetary_value: 300, r_score: 3, f_score: 3, m_score: 3, rfm_segment: loyal}
-        - {customer_key: 4, recency_days: 1, frequency_orders: 4, monetary_value: 400, r_score: 4, f_score: 4, m_score: 4, rfm_segment: champions}
-        - {customer_key: 5, recency_days: 0, frequency_orders: 5, monetary_value: 500, r_score: 5, f_score: 5, m_score: 5, rfm_segment: champions}
+        - {customer_key: 1, recency_days: 4, frequency_orders: 1, monetary_value: 100, refund_adjusted_spend: 100, r_score: 1, f_score: 1, m_score: 1, rfm_segment: general}
+        - {customer_key: 2, recency_days: 3, frequency_orders: 2, monetary_value: 200, refund_adjusted_spend: 200, r_score: 2, f_score: 2, m_score: 2, rfm_segment: general}
+        - {customer_key: 3, recency_days: 2, frequency_orders: 3, monetary_value: 300, refund_adjusted_spend: 300, r_score: 3, f_score: 3, m_score: 3, rfm_segment: loyal}
+        - {customer_key: 4, recency_days: 1, frequency_orders: 4, monetary_value: 400, refund_adjusted_spend: 400, r_score: 4, f_score: 4, m_score: 4, rfm_segment: champions}
+        - {customer_key: 5, recency_days: 0, frequency_orders: 5, monetary_value: 500, refund_adjusted_spend: 50, r_score: 5, f_score: 5, m_score: 5, rfm_segment: champions}
 
   - name: int_consent_events_keeps_only_sourced_v13_statements
     description: >

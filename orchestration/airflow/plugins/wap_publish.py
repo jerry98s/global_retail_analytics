@@ -94,6 +94,9 @@ log = logging.getLogger(__name__)
 WAP_TABLES: list[tuple[str, str]] = [
     ("finance", "fact_sales"),
     ("finance", "fact_returns"),
+    ("finance", "loyalty_purchase_daily"),
+    ("finance", "loyalty_refunds_daily"),
+    ("control", "pos_financial_publication"),
     ("finance", "fact_inventory_snapshot"),
     ("control", "inventory_publication"),
     ("marketing", "dim_customer"),
@@ -113,6 +116,9 @@ WAP_TABLES: list[tuple[str, str]] = [
 FINANCE_SUMMARY_TABLES: list[tuple[str, str]] = [
     ("finance", "fact_sales"),
     ("finance", "fact_returns"),
+    ("finance", "loyalty_purchase_daily"),
+    ("finance", "loyalty_refunds_daily"),
+    ("control", "pos_financial_publication"),
     ("finance", "fact_inventory_snapshot"),
     ("control", "inventory_publication"),
     ("summary", "sales_daily_store"),
@@ -391,6 +397,12 @@ def publish_gold(
     _begin(conn, dialect)
     try:
         for schema, table, live_exists, columns, added in plan:
+            if (schema, table) == ("control", "pos_financial_publication"):
+                _exec(
+                    conn,
+                    "UPDATE control_pending.pos_financial_publication SET published_at = current_timestamp",
+                    dialect,
+                )
             if added:
                 log.info("WAP adding columns to %s.%s: %s", schema, table, added)
             for sql in build_publish_statements(

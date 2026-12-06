@@ -26,8 +26,10 @@ unit_tests:
           - {transaction_id: T2, line_item_number: 1, transaction_date: "2026-11-18", dt: "2026-11-18", product_id: P1, is_voided: true}
           - {transaction_id: T3, line_item_number: 1, transaction_date: "2026-11-18", dt: "2026-11-18", product_id: P2, is_voided: false}
       - input: ref('dim_product')
-        rows:
-          - {product_id: P1, product_key: 11, effective_from: "2026-01-01", effective_to: null}
+        format: sql
+        rows: |
+          select 'P1' as product_id, 11 as product_key,
+                 date '2026-01-01' as effective_from, cast(null as date) as effective_to
       - input: source('gold_finance', 'dim_store')
         rows:
           - {store_id: S1, store_key: 21}
@@ -66,8 +68,10 @@ unit_tests:
           - {transaction_id: T1, line_item_number: 1, transaction_date: "2026-02-01", dt: "2026-02-01", product_id: P1, is_voided: false}
           - {transaction_id: T2, line_item_number: 1, transaction_date: "2026-01-15", dt: "2026-01-15", product_id: P1, is_voided: false}
       - input: ref('dim_product')
-        rows:
-          - {product_id: P1, product_key: 11, effective_from: "2026-01-01", effective_to: null}
+        format: sql
+        rows: |
+          select 'P1' as product_id, 11 as product_key,
+                 date '2026-01-01' as effective_from, cast(null as date) as effective_to
       - input: source('gold_finance', 'dim_store')
         rows:
           - {store_id: S1, store_key: 21}
@@ -96,9 +100,12 @@ unit_tests:
         rows:
           - {transaction_id: T1, line_item_number: 1, transaction_date: "2026-11-18", dt: "2026-11-18", product_id: P1, is_voided: false}
       - input: ref('dim_product')
-        rows:
-          - {product_id: P1, product_key: 11, effective_from: "2026-11-01", effective_to: "2026-11-20"}
-          - {product_id: P1, product_key: 12, effective_from: "2026-11-20", effective_to: null}
+        format: sql
+        rows: |
+          select 'P1' as product_id, 11 as product_key,
+                 date '2026-11-01' as effective_from, date '2026-11-20' as effective_to
+          union all select 'P1', 12, date '2026-11-20',
+                           cast(null as date)
       - input: source('gold_finance', 'dim_store')
         rows:
           - {store_id: S1, store_key: 21}

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from ingestion.batch import extract_pos_loyalty_ids as loyalty_writer
 from ingestion.batch.extract_pos_loyalty_ids import (
     distinct_loyalty_table,
     extract_local,
@@ -17,13 +20,18 @@ from ingestion.batch.extract_pos_loyalty_ids import (
     parse_dates,
 )
 from spark.identity_resolution.graph_logic import resolve_identity_graph
+from spark.identity_resolution import pos_loyalty
 from spark.identity_resolution.pos_loyalty import (
+    delivery_sources,
     local_partition_dates,
     local_path,
     parse_manifest,
     pos_data_path_beside,
     require_committed_coverage,
     resolve_files,
+    source_digest,
+    validate_delivery,
+    verify_committed_files,
 )
 
 pytestmark = pytest.mark.unit
@@ -36,6 +44,12 @@ def _pos_file(directory: Path, txn_date: str, rows: list[dict], name: str = "par
     part = directory / "data" / f"dt={txn_date}"
     part.mkdir(parents=True, exist_ok=True)
     pq.write_table(pa.Table.from_pylist(rows), part / name)
+
+
+def _empty_parquet(directory: Path, txn_date: str, column: str) -> None:
+    partition = directory / "data" / f"dt={txn_date}"
+    partition.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({column: pa.array([], type=pa.string())}), partition / "part-00000.parquet")
 
 
 def _ids(path: Path) -> list[str]:
@@ -144,17 +158,14 @@ def test_distinct_table_rejects_a_file_without_loyalty_id() -> None:
         distinct_loyalty_table(pa.table({"store_id": ["S1"]}))
 
 
-class _Body:
-    def __init__(self, payload: bytes) -> None:
-        self._payload = payload
-
-    def read(self) -> bytes:
-        return self._payload
-
-
 class _FakeS3:
+    class exceptions:
+        class NoSuchKey(KeyError):
+            pass
+
     def __init__(self) -> None:
         self.objects: dict[tuple[str, str], bytes] = {}
+        self.versions: dict[tuple[str, str], str] = {}
 
     def get_paginator(self, name: str):
         assert name == "list_objects_v2"
@@ -172,7 +183,15 @@ class _FakeS3:
         return _Pager()
 
     def get_object(self, Bucket: str, Key: str):
-        return {"Body": _Body(self.objects[(Bucket, Key)])}
+        try:
+            data = self.objects[(Bucket, Key)]
+        except KeyError as exc:
+            raise self.exceptions.NoSuchKey from exc
+        return {"Body": io.BytesIO(data), **self.head_object(Bucket, Key)}
+
+    def head_object(self, Bucket: str, Key: str):
+        location = (Bucket, Key)
+        return {"VersionId": self.versions.get(location, "1"), "ETag": "same"}
 
     def put_object(self, Bucket: str, Key: str, Body: bytes) -> None:
         self.objects[(Bucket, Key)] = Body
@@ -292,5 +311,157 @@ def test_identity_job_pins_the_manifest_before_it_writes() -> None:
     assert "rglob" not in src
     assert "missing_loyalty_message" not in src
     assert main.index("pin_loyalty(") < main.index("promote_events(")
-    assert "require_committed_coverage" in src
+    pin = src.split("def pin_loyalty(", 1)[1].split("def _file_bytes(", 1)[0]
+    assert pin.count("_read_manifest(") == 1
+    assert "verify_committed_files" in pin
+    assert "delivery_sources" not in pin
     assert "getFileStatus" in src
+
+
+def test_local_delivery_rejects_a_same_date_replacement(tmp_path: Path) -> None:
+    sales, returns, loyalty = (tmp_path / n for n in ("sales", "returns", "loyalty"))
+    day = "2026-11-25"
+    _pos_file(sales, day, [{"loyalty_id": "L1"}])
+    with pytest.raises(FileNotFoundError, match="returns delivery missing"):
+        extract_local(sales, [day], loyalty, returns_dir=returns)
+    assert not (loyalty / "manifest").exists()
+    _empty_parquet(returns, day, "return_id")
+    first = extract_local(sales, [day], loyalty, returns_dir=returns)
+    assert first["format_version"] == 2
+    assert first["published_at"].endswith("Z")
+    assert first["files"][0]["row_count"] == 1
+    assert validate_delivery(first, delivery_sources(str(sales), str(returns))) == first["run_id"]
+    _pos_file(sales, day, [{"loyalty_id": "L2"}])
+    with pytest.raises(ValueError, match="sales changed since delivery"):
+        validate_delivery(first, delivery_sources(str(sales), str(returns)))
+    second = extract_local(sales, [day], loyalty, returns_dir=returns)
+    assert second["source_batch_id"] != first["source_batch_id"]
+    assert _ids(_file_for(loyalty, day)) == ["L2"]
+    assert _ids(loyalty / first["files"][0]["relative_path"]) == ["L1"]
+    assert _manifest(loyalty) == second
+
+
+def test_empty_delivery_has_a_verified_zero_row_extract(tmp_path: Path) -> None:
+    sales, returns, loyalty = (tmp_path / name for name in ("sales", "returns", "loyalty"))
+    day = "2026-11-25"
+    _empty_parquet(sales, day, "loyalty_id")
+    _empty_parquet(returns, day, "return_id")
+    committed = extract_local(sales, [day], loyalty, returns_dir=returns)
+    assert committed["files"][0]["row_count"] == 0
+    assert _ids(Path(verify_committed_files(str(loyalty), committed)[0])) == []
+
+
+def test_restating_multiple_dates_keeps_a_reader_on_the_previous_committed_version(tmp_path, monkeypatch) -> None:
+    sales, returns, loyalty = (tmp_path / name for name in ("sales", "returns", "loyalty"))
+    days = ["2026-11-24", "2026-11-25"]
+    for day, identity in zip(days, ["L1", "L2"]):
+        _pos_file(sales, day, [{"loyalty_id": identity}])
+        _empty_parquet(returns, day, "return_id")
+    first = extract_local(sales, days, loyalty, returns_dir=returns)
+    for day, identity in zip(days, ["L3", "L4"]):
+        _pos_file(sales, day, [{"loyalty_id": identity}])
+
+    def interrupt_before_pointer(*_):
+        pinned = _manifest(loyalty)
+        assert pinned == first
+        paths = verify_committed_files(str(loyalty), pinned)
+        assert [_ids(Path(path)) for path in paths] == [["L1"], ["L2"]]
+        raise RuntimeError("interrupted before commit")
+
+    with monkeypatch.context() as changes:
+        changes.setattr(loyalty_writer, "_commit_local_manifest", interrupt_before_pointer)
+        with pytest.raises(RuntimeError, match="interrupted before commit"):
+            extract_local(sales, days, loyalty, returns_dir=returns)
+    assert _manifest(loyalty) == first
+    assert list(loyalty.glob("run=*")) == [loyalty / f"run={first['run_id']}"]
+    second = extract_local(sales, days, loyalty, returns_dir=returns)
+    assert [_ids(Path(path)) for path in verify_committed_files(str(loyalty), second)] == [["L3"], ["L4"]]
+    assert [_ids(Path(path)) for path in verify_committed_files(str(loyalty), first)] == [["L1"], ["L2"]]
+
+
+def test_committed_loyalty_file_corruption_or_loss_fails_validation(tmp_path: Path) -> None:
+    sales, returns, loyalty = (tmp_path / name for name in ("sales", "returns", "loyalty"))
+    day = "2026-11-25"
+    _pos_file(sales, day, [{"loyalty_id": "L1"}])
+    _empty_parquet(returns, day, "return_id")
+    committed = extract_local(sales, [day], loyalty, returns_dir=returns)
+    path = _file_for(loyalty, day)
+    pq.write_table(pa.table({"loyalty_id": ["L2"]}), path)
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        verify_committed_files(str(loyalty), committed)
+    path.unlink()
+    with pytest.raises(FileNotFoundError):
+        verify_committed_files(str(loyalty), committed)
+
+
+def test_s3_delivery_binds_the_versions_used_for_returns() -> None:
+    client = _FakeS3()
+    sales, returns, loyalty = "s3://bronze/sales", "s3://bronze/returns", "s3://bronze/loyalty"
+    day = "2026-11-25"
+    sale_key = ("bronze", f"sales/data/dt={day}/part.parquet")
+    refund_key = ("bronze", f"returns/data/dt={day}/part.parquet")
+    client.objects[sale_key] = _parquet_bytes([{"loyalty_id": "L1"}])
+    client.objects[refund_key] = b"return-delivery"
+    observed = delivery_sources(sales, returns, client)
+    digest = source_digest(observed["sales"])
+    manifest = extract_s3(sales, loyalty, [day], client, returns_s3=returns, expected_sales_digest=digest)
+    assert validate_delivery(manifest, observed) == manifest["run_id"]
+    client.versions[sale_key] = "2"  # Same ETag and key, different object version.
+    with pytest.raises(ValueError, match="sales changed since returns generation"):
+        extract_s3(sales, loyalty, [day], client, returns_s3=returns, expected_sales_digest=digest)
+    assert json.loads(client.objects[("bronze", "loyalty/manifest")]) == manifest
+    with pytest.raises(ValueError, match="sales changed since delivery"):
+        validate_delivery(manifest, delivery_sources(sales, returns, client))
+    client.versions[sale_key] = "1"
+    client.versions[refund_key] = "2"
+    with pytest.raises(ValueError, match="returns changed since delivery"):
+        validate_delivery(manifest, delivery_sources(sales, returns, client))
+
+
+def test_verified_manifest_cannot_omit_a_committed_sales_date(tmp_path: Path) -> None:
+    sales, returns, loyalty = (tmp_path / name for name in ("sales", "returns", "loyalty"))
+    day = "2026-11-25"
+    _pos_file(sales, day, [{"loyalty_id": "L1"}])
+    _empty_parquet(returns, day, "return_id")
+    committed = extract_local(sales, [day], loyalty, returns_dir=returns)
+    with pytest.raises(ValueError, match="do not cover the recorded POS sales dates"):
+        parse_manifest({**committed, "dates": [], "files": []})
+
+
+def test_reading_candidate_checks_the_s3_version_returned_by_get_object() -> None:
+    class OverwrittenSource(_FakeS3):
+        def get_object(self, Bucket: str, Key: str):
+            response = super().get_object(Bucket, Key)
+            if Key.startswith("sales/data/"):
+                response["VersionId"] = "2"
+            return response
+
+    client = OverwrittenSource()
+    day = "2026-11-25"
+    client.objects[("bronze", f"sales/data/dt={day}/sales.parquet")] = _parquet_bytes([{"loyalty_id": "L1"}])
+    client.objects[("bronze", f"returns/data/dt={day}/returns.parquet")] = b"zero-row"
+    with pytest.raises(ValueError, match="POS source changed while extracting loyalty IDs"):
+        extract_s3("s3://bronze/sales", "s3://bronze/loyalty", [day], client, returns_s3="s3://bronze/returns")
+    assert ("bronze", "loyalty/manifest") not in client.objects
+
+
+def test_cloud_delivery_cli_describes_empty_and_committed_coverage(monkeypatch, capsys) -> None:
+    client = _FakeS3()
+    sales, returns, loyalty = "s3://bronze/sales", "s3://bronze/returns", "s3://bronze/loyalty"
+    monkeypatch.setitem(sys.modules, "boto3", SimpleNamespace(client=lambda _: client))
+    argv = ["pos_loyalty", "--sales", sales, "--returns", returns, "--loyalty", loyalty]
+    monkeypatch.setattr(sys, "argv", argv + ["--describe"])
+    pos_loyalty._main()
+    assert json.loads(capsys.readouterr().out) == {"run_id": "empty", "coverage_through_date_key": None}
+
+    day = "2026-11-25"
+    client.objects[("bronze", f"sales/data/dt={day}/sales.parquet")] = _parquet_bytes([{"loyalty_id": "L1"}])
+    client.objects[("bronze", f"returns/data/dt={day}/returns.parquet")] = b"zero-row"
+    committed = extract_s3(sales, loyalty, [day], client, returns_s3=returns)
+    pos_loyalty._main()
+    assert json.loads(capsys.readouterr().out) == {
+        "run_id": committed["run_id"], "coverage_through_date_key": 20261125,
+    }
+    monkeypatch.setattr(sys, "argv", argv + ["--expected-run", committed["run_id"]])
+    pos_loyalty._main()
+    assert capsys.readouterr().out.strip() == committed["run_id"]

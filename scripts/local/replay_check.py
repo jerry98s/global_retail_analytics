@@ -26,7 +26,10 @@ sys.path.insert(0, str(_REPO))
 
 from orchestration.airflow.plugins.wap_publish import WAP_TABLES  # noqa: E402
 
-RUN_COLUMNS = frozenset({"export_run_id", "run", "computed_at", "last_updated_at"})
+RUN_COLUMNS = frozenset({
+    "export_run_id", "run", "computed_at", "last_updated_at", "finance_release_id",
+    "published_at", "finance_published_at",
+})
 
 SPARK_EXPORTS = [
     ("silver", "clickstream_events"),
@@ -40,6 +43,7 @@ BUSINESS_MODELS = [
     ("intermediate", "int_identity_changes"),
     ("intermediate", "int_session_reconstruction"),
     ("intermediate", "int_customer_consent"),
+    ("intermediate", "int_customer_financial_activity"),
     ("intermediate", "int_rfm_scoring"),
     ("intermediate", "int_order_reconciliation"),
 ]

@@ -37,11 +37,38 @@ leaves the previous manifest in place. An empty POS file is still committed,
 so a correction that removes a card drops it. A one-day run does not drop
 the other committed dates.
 
-The hourly identity job reads that manifest (`--pos-loyalty-path` is the
-extract root) and does not read POS line items. It pins the manifest file
-list before it writes anything. A POS date the manifest does not cover fails
-the run, so the previous identity tables stay. dbt still reads
-`bronze.pos_transactions` for monetary metrics.
+The manifest also records the sale and return file sets. Local publication
+records content hashes. Cloud publication records S3 object version IDs and
+ETags. The daily generator records the sales snapshot before generating
+returns, and the delivery commit checks it again. Restatements publish the
+operator's delivered sales and returns together. A delivered zero-row
+Parquet file is valid, including on a day without any refunds.
+
+The version-2 manifest includes `run_id`, UTC `published_at`, covered
+`dates`, `sources` and a `source_batch_id` computed from the sales and return
+source snapshots. Each `files` entry has the date, immutable relative path,
+record count and SHA-256 of the Parquet file.
+
+The hourly identity job pins one committed manifest and validates its
+immutable files before writing. A newer daily delivery can be in progress
+while the existing complete manifest remains usable. The job logs its
+published and covered dates, with `complete_stale` for coverage older than
+the previous UTC date. A missing manifest or a missing or corrupt listed file
+blocks publication of a new identity version. An empty Parquet file with a
+valid manifest entry can confirm a delivered empty day.
+
+Finance still validates the sales and returns file sets against the
+manifest. DuckDB validates before and after its transactional load.
+The cloud warehouse DAG checks the delivery before reading POS and again
+before publishing Gold. The warehouse registers both Spectrum partitions
+before committing the new manifest. Marketing reads the committed Finance
+aggregates through [ADR-018](ADR-018-loyalty-finance-publication.md).
+
+Spectrum still reads the current objects in the registered partitions.
+If a delivery changes during a cloud run, rerun from the input check after
+the new manifest commits. Each manifest revision is retained under its run
+prefix. A replay of an older cloud delivery requires restoring its
+recorded object versions as a new delivery.
 
 The bytes logged for the identity stage are the sizes of the pinned files,
 so an S3 input is counted.
@@ -50,12 +77,13 @@ so an S3 input is counted.
 
 - The hourly job's schema dependency on POS is the loyalty-id column of the
   extract, not the POS line-item schema.
-- A restatement must commit the extract for the delivered dates before the
-  next identity job. The warehouse DAG does this after generating POS, and
-  uploads the manifest last. Local `-Task pos-parquet` does it, including
-  when the generators are skipped.
-- Successful run directories are left in place. A reader that already pinned
-  a manifest can finish against those files. A failed run's directory is
-  removed.
+- The first version-2 publication rebuilds the loyalty extract for existing
+  sales partitions. Republish before running the hourly identity job against
+  an older standard manifest. Later publications update the requested dates
+  and reject changes outside that range. To republish a corrected local
+  delivery, run `-Task pos-parquet` with its restatement dates before Spark
+  and dbt.
+- Keep committed run files for readers that have already pinned a manifest.
+  Failed candidate generations leave the previous manifest in place.
 - The number of committed dates still grows by one per day, as POS does.
   Each file is the distinct ids for that day.

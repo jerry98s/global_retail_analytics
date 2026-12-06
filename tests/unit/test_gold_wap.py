@@ -513,7 +513,9 @@ class TestDagWapContract:
         src = _read(_DAGS / "warehouse_daily_batch_pipeline.py")
         assert "clone_finance_summary_task" in src
         # Pending vars come from pos_restatement.pos_dbt_vars (tested there).
-        assert src.count("{{ pos_dbt_vars(params) }}") == 2
+        assert src.count("{{ pos_dbt_vars(params, ti.xcom_pull(task_ids='pin_pos_delivery')) }}") == 2
+        assert "pos_financial_publication" in src
+        assert src.index(">> dbt_tests") < src.index(">> verify_pos_delivery") < src.index(">> wap_publish")
         assert "wap_publish" in src
         assert '"scope": "finance", "tables": OWNED_TABLES' in src
         assert src.index("row_count_reconcile\n") < src.index(">> wap_publish")

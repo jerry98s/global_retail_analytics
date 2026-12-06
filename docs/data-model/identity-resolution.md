@@ -151,10 +151,18 @@ Nothing is inferred: loyalty membership and signing in are not consent.
 
 ## RFM and order reconciliation
 
-- `int_rfm_scoring` uses confirmed POS transactions only (via `loyalty_id`).
-  Scores run 1 to 5, where 5 is the most recent, most frequent or highest
-  spend. Recency is measured from the latest non-voided transaction date in
-  the data, so a replay scores the same.
+- `int_customer_financial_activity` maps the committed daily purchase and
+  refund tables through the current loyalty-to-customer graph. It reconciles
+  mapped, unmapped, and anonymous activity against the same finance release.
+- `int_rfm_scoring` uses pre-refund sales for the monetary score. Scores
+  run 1 to 5, where 5 is the most recent, most frequent or highest spend.
+  Recency is measured from the finance release's latest recognized sale
+  date, including anonymous sales. The same release and mapping replay to
+  the same business measures.
+- Customer 360 exposes pre-refund sales, recognized refunds and
+  refund-adjusted historical spend separately. It carries the daily finance
+  release separately from the hourly profile update. See the
+  [loyalty finance example](./loyalty-finance.md).
 - Online checkouts are observations, not revenue. `int_order_reconciliation`
   lists one row per `order_id` with its session and customer. POS has no
   `order_id` yet, so every order is `unconfirmed`; matching needs a POS
@@ -168,7 +176,8 @@ bronze.clickstream_events + bronze/pos_loyalty_ids
                            → consumer_current/identity_resolution (Parquet)
   → int_identity_resolution (thin view over the silver source)
   → int_session_reconstruction → fact_customer_session
-  → int_rfm_scoring (confirmed POS via loyalty_id)
+  → int_customer_financial_activity ← published daily loyalty purchases + refunds
+  → int_rfm_scoring (confirmed purchases and refund-adjusted spend)
   → int_consent_events → int_customer_consent
   → dim_customer
   → int_order_reconciliation (checkout observations, unconfirmed)

@@ -40,6 +40,8 @@ models:
                 field: store_key
       - name: original_date_key
         description: "Date key of the original sale; NULL when eligibility_status is UNKNOWN_SALE."
+      - name: original_loyalty_id
+        description: "Normalized loyalty ID from the validated original sale line, null for anonymous or unknown original sales."
       - name: return_id
         description: "Return transaction identifier; one per original ticket and return day."
         tests: [not_null]

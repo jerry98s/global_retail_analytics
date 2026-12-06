@@ -32,9 +32,14 @@ class TestClickstreamDbtGapFixes:
 
     def test_rfm_counts_confirmed_pos_revenue_only(self) -> None:
         src = _read(_DBT / "models/intermediate/int_rfm_scoring.sql")
-        assert "stg_pos_transactions" in src
-        assert "int_session_reconstruction" not in src
-        assert "current_date" not in src
+        activity = _read(_DBT / "models/intermediate/int_customer_financial_activity.sql")
+        assert "ref('int_customer_financial_activity')" in src
+        for forbidden in ("stg_pos_transactions", "int_session_reconstruction", "current_date"):
+            assert forbidden not in src + activity
+        assert "source('gold_finance', 'loyalty_purchase_daily')" in activity
+        assert "source('gold_finance', 'loyalty_refunds_daily')" in activity
+        assert "source('gold_control', 'pos_financial_publication')" in activity
+        assert "order by sales_before_refunds" in src
 
     def test_consent_has_no_loyalty_default(self) -> None:
         src = _read(_DBT / "models/marts/marketing/dim_customer.sql")

@@ -187,6 +187,40 @@ objects:
     freshness_sla_minutes: 1440
     is_active: true
 
+  - object_fqn: finance.loyalty_purchase_daily
+    object_type: table
+    platform_layer: gold
+    domain: finance
+    owner: analytics-engineering
+    grain: (date_key, loyalty_id)
+    timestamp_column: date_key
+    # Sparse activity. The associated control row is the release SLA target.
+    freshness_sla_minutes: null
+    is_active: true
+
+  - object_fqn: finance.loyalty_refunds_daily
+    object_type: table
+    platform_layer: gold
+    domain: finance
+    owner: analytics-engineering
+    grain: (date_key, loyalty_id)
+    timestamp_column: date_key
+    freshness_sla_minutes: null
+    is_active: true
+
+  - object_fqn: control.pos_financial_publication
+    object_type: table
+    platform_layer: gold
+    domain: finance
+    owner: analytics-engineering
+    grain: one row for the latest committed POS finance release
+    timestamp_column: null
+    published_column: published_at
+    cutoff_column: coverage_through_date_key
+    freshness_basis: published
+    freshness_sla_minutes: 1680
+    is_active: true
+
   - object_fqn: finance.fact_inventory_snapshot
     object_type: table
     platform_layer: gold
@@ -243,6 +277,16 @@ objects:
     domain: marketing
     owner: analytics-engineering
     grain: (customer_key)
+    timestamp_column: null
+    freshness_sla_minutes: null
+    is_active: true
+
+  - object_fqn: intermediate.int_customer_financial_activity
+    object_type: table
+    platform_layer: intermediate
+    domain: marketing
+    owner: analytics-engineering
+    grain: (attribution_status, customer_key)
     timestamp_column: null
     freshness_sla_minutes: null
     is_active: true

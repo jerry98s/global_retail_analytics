@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import jinja2
 import pytest
@@ -111,6 +112,7 @@ def _render(template: str, params: dict) -> str:
     env = jinja2.Environment(undefined=jinja2.StrictUndefined)
     return env.from_string(template).render(
         params=params,
+        ti=SimpleNamespace(xcom_pull=lambda **_: "sales-snapshot"),
         ds="2026-11-04",
         var={"value": {
             "artifacts_bucket": "artifacts-example",
@@ -176,13 +178,11 @@ def test_loyalty_extract_covers_the_run_dates_including_a_restatement() -> None:
     assert "exit 0" not in daily
     assert '--dates "2026-11-04"' in daily
     assert 'pos_loyalty_ids/data/dt=' not in daily
-    assert daily.index('--exclude "manifest"') < daily.rindex("pos_loyalty_ids/manifest")
+    assert '--returns-s3 "s3://bronze-example/iceberg/bronze/pos_returns/"' in daily
+    assert '--expected-sales-digest "sales-snapshot"' in daily
     ranged = _render(_task_template("extract_pos_loyalty_ids", "bash_command"), _RANGE)
-    assert "extract_pos_loyalty_ids" in ranged
     assert '--dates "2026-10-01,2026-10-02,2026-10-03"' in ranged
-    for day in ("2026-10-01", "2026-10-02", "2026-10-03"):
-        assert f"pos_transactions/data/dt={day}/" in ranged
-    assert ranged.index('--exclude "manifest"') < ranged.rindex("pos_loyalty_ids/manifest")
+    assert "--expected-sales-digest" not in ranged
 
 
 def test_returns_lookback_comes_from_the_generator() -> None:
@@ -287,3 +287,10 @@ def test_no_candidate_leaves_baseline_unchanged() -> None:
         {"baseline_candidate": None, "baseline_var": var}, var_set=store.__setitem__
     ) is False
     assert store[var] == '{"finance.fact_sales": 1}'
+
+def test_restatement_pins_the_entire_delivery_coverage() -> None:
+    delivery = json.dumps({"run_id": "delivery-1", "coverage_through_date_key": 20261101})
+    variables = json.loads(pr.pos_dbt_vars(_RANGE, delivery))
+    assert variables["pos_restate_to"] == "2026-10-03"
+    assert variables["pos_source_delivery_id"] == "delivery-1"
+    assert variables["pos_coverage_through_date_key"] == 20261101

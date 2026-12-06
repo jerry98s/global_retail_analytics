@@ -35,6 +35,8 @@ sources:
     database: "{% if target.type != 'duckdb' %}{{ env_var('BRONZE_DB', 'dev') }}{% endif %}"
     schema: "{{ env_var('BRONZE_SCHEMA', 'bronze') }}"
     tables:
+      - name: pos_finance_delivery
+        description: "Local loader stamp for the exact POS delivery loaded into DuckDB."
       - name: pos_transactions
       - name: pos_returns
   - name: silver
@@ -75,6 +77,8 @@ sources:
     schema: control
     tables:
       - name: inventory_publication
+      - name: pos_financial_publication
+        description: "Finance release committed with both daily loyalty aggregate tables."
   - name: gold_finance
     database: "{% if target.type != 'duckdb' %}{{ env_var('GOLD_DB', 'dev') }}{% endif %}"
     # WAP (ADR-009): reference dims dim_date/dim_store are NOT published through
@@ -83,6 +87,10 @@ sources:
     # schema intentionally does NOT switch to finance_pending.
     schema: "{{ env_var('GOLD_SCHEMA', 'finance') }}"
     tables:
+      - name: loyalty_purchase_daily
+        description: "Live daily recognized POS purchase activity by loyalty id."
+      - name: loyalty_refunds_daily
+        description: "Live daily recognized refunds by original sale loyalty id."
       - name: dim_date
         # dim_date is loaded by the Redshift bootstrap on main from
         # the date seed on main (calendar 2020-01-01

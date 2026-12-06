@@ -34,12 +34,28 @@ models:
                 min_value: 0
                 max_value: 1
       - name: total_lifetime_value
-        description: "Total lifetime value (monetary_value from int_rfm_scoring); 0 when RFM is unavailable."
+        description: "Legacy name for recognized historical sales before refunds. Zero when RFM is unavailable."
         tests:
           - not_null
           - dbt_utils.accepted_range:
               arguments:
                 min_value: 0
+      - name: sales_before_refunds
+        description: "Historical recognized POS sales for the current resolved customer."
+      - name: recognized_refund_amount
+        description: "Historical recognized refunds of this customer's purchases."
+      - name: refund_adjusted_spend
+        description: "Historical sales less recognized refunds. Null until a finance release is committed."
+      - name: purchase_frequency
+        description: "Distinct recognized POS purchases across all mapped loyalty IDs."
+      - name: last_purchase_date
+        description: "Last recognized POS sale date for the customer."
+      - name: finance_release_id
+        description: "Committed daily finance release consumed by this profile."
+      - name: finance_coverage_through_date_key
+        description: "Latest POS date delivered in the finance release."
+      - name: finance_published_at
+        description: "Timestamp of the daily finance release, independent of profile refresh time."
       - name: marketing_consent
         description: "Marketing consent flag: the customer's latest explicit marketing statement; false with no statement (loyalty membership is not consent)."
         tests: [not_null]

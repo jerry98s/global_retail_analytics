@@ -32,6 +32,7 @@ MARKETING_LIVE_MODELS: tuple[str, ...] = (
     "int_identity_shared_devices",
     "int_session_reconstruction",
     "int_order_reconciliation",
+    "int_customer_financial_activity",
     "int_rfm_scoring",
     "int_consent_events",
     "int_customer_consent",
@@ -63,7 +64,7 @@ QUALITY_SELECTIONS: dict[str, dict[str, object]] = {
         "select": select(
             WAREHOUSE_LIVE_MODELS,
             "marts.finance sales_daily_store inventory_daily_product_store "
-            "inventory_position_daily inventory_publication",
+            "inventory_position_daily inventory_publication pos_financial_publication",
             WAREHOUSE_SOURCE_TESTS,
         ),
         "exclude": [],

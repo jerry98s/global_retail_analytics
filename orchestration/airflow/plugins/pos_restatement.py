@@ -79,7 +79,9 @@ def pos_partition_dates(params: dict[str, Any], ds: str) -> list[str]:
     return [(first + timedelta(days=n)).isoformat() for n in range((last - first).days + 1)]
 
 
-def pos_dbt_vars(params: dict[str, Any]) -> str:
+def pos_dbt_vars(
+    params: dict[str, Any], delivery: str | None = None,
+) -> str:
     """dbt --vars JSON for the pending build and audit of this run."""
     dbt_vars: dict[str, Any] = {"wap_phase": "pending"}
     window = restatement_range(params)
@@ -89,6 +91,15 @@ def pos_dbt_vars(params: dict[str, Any]) -> str:
     empty_days = restatement_empty_dates(params)
     if empty_days:
         dbt_vars["pos_restate_empty_dates"] = [day.isoformat() for day in empty_days]
+    if delivery is not None:
+        publication = json.loads(delivery)
+        delivery_id = publication["run_id"]
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", delivery_id):
+            raise ValueError("Invalid POS delivery ID")
+        dbt_vars["pos_source_delivery_id"] = delivery_id
+        coverage = publication["coverage_through_date_key"]
+        if coverage is not None:
+            dbt_vars["pos_coverage_through_date_key"] = int(coverage)
     return json.dumps(dbt_vars)
 
 

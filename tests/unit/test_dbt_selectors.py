@@ -55,7 +55,7 @@ def test_quality_scopes_use_the_owning_dag_selections():
     assert quality_selection("finance")["select"] == select(
         WAREHOUSE_LIVE_MODELS,
         "marts.finance sales_daily_store inventory_daily_product_store "
-        "inventory_position_daily inventory_publication",
+        "inventory_position_daily inventory_publication pos_financial_publication",
         WAREHOUSE_SOURCE_TESTS,
     )
     assert "OWNED_SELECT" in warehouse and "marts.finance sales_daily_store" in warehouse

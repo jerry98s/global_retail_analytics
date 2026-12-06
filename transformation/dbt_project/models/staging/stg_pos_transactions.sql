@@ -23,7 +23,7 @@ with typed as (
         cast(transaction_date as date) as transaction_date,
         cast(store_id as varchar) as store_id,
         cast(product_id as varchar) as product_id,
-        nullif(cast(loyalty_id as varchar), '') as loyalty_id,
+        nullif(trim(cast(loyalty_id as varchar)), '') as loyalty_id,
         cast(quantity_sold as integer) as quantity_sold,
         cast(gross_revenue as decimal(18,2)) as gross_revenue,
         cast(net_revenue as decimal(18,2)) as net_revenue,

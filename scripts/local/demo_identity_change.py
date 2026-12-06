@@ -172,11 +172,16 @@ def main() -> int:
 
     print("Phase 1: unverified sign-in and one purchase on each card", flush=True)
     pos_dir = _REPO / ".local" / "iceberg" / "bronze" / "pos_transactions"
-    path = write_identity_change_parquet(pos_dir, date.today())
+    day = date.today()
+    returns_dir = pos_dir.parent / "pos_returns"
+    if not (returns_dir / "data" / f"dt={day}" / "part-00000.parquet").is_file():
+        _stack("pos-parquet")
+    path = write_identity_change_parquet(pos_dir, day)
     loyalty = extract_local(
         pos_dir,
-        [date.today().isoformat()],
-        _REPO / ".local" / "iceberg" / "bronze" / "pos_loyalty_ids",
+        [day.isoformat()],
+        pos_dir.parent / "pos_loyalty_ids",
+        returns_dir=returns_dir,
     )
     print(f"  wrote {path}", flush=True)
     print(f"  loyalty extract {loyalty['run_id']}", flush=True)

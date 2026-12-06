@@ -1,0 +1,87 @@
+version: 2
+
+models:
+  - name: loyalty_purchase_daily
+    description: Finance-owned daily recognized POS purchases by normalized loyalty ID. Published with fact_sales.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [date_key, loyalty_id]
+    columns:
+      - name: date_key
+        description: Sale business date.
+        data_tests: [not_null]
+      - name: loyalty_id
+        description: Natural loyalty ID on the purchase.
+        data_tests: [not_null]
+      - name: transaction_count
+        description: Distinct recognized tickets.
+        data_tests: [not_null]
+      - name: units_sold
+        description: Recognized units sold.
+        data_tests: [not_null]
+      - name: gross_revenue
+        description: Recognized sales before discounts.
+        data_tests: [not_null]
+      - name: net_revenue
+        description: Recognized sales after discounts and before refunds.
+        data_tests: [not_null]
+      - name: gross_margin
+        description: Recognized sales margin before any refund cost reversal.
+        data_tests: [not_null]
+  - name: loyalty_refunds_daily
+    description: Finance-owned daily recognized refunds by original sale loyalty ID. Published with fact_returns.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [date_key, loyalty_id]
+    columns:
+      - name: date_key
+        description: Refund processing business date.
+        data_tests: [not_null]
+      - name: loyalty_id
+        description: Natural loyalty ID on the original sale line.
+        data_tests: [not_null]
+      - name: refund_transaction_count
+        description: Distinct recognized return tickets for this card and date.
+        data_tests: [not_null]
+      - name: units_returned
+        description: Recognized units returned.
+        data_tests: [not_null]
+      - name: refund_amount
+        description: Recognized refunds in exact decimal currency.
+        data_tests: [not_null]
+  - name: pos_financial_publication
+    description: One finance release record committed atomically with POS facts and loyalty aggregates.
+    data_tests:
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "coverage_through_date_key is null or last_purchase_date_key is null or coverage_through_date_key >= last_purchase_date_key"
+    columns:
+      - name: finance_release_id
+        description: dbt invocation that built this candidate.
+        data_tests: [not_null, unique]
+      - name: source_delivery_id
+        description: Validated POS manifest ID. May be null in an isolated fixture run.
+      - name: coverage_through_date_key
+        description: Latest delivered POS business date, including an empty delivery.
+      - name: last_purchase_date_key
+        description: Latest recognized sale date across all transactions, including anonymous tickets.
+      - name: published_at
+        description: Timestamp assigned inside the finance WAP transaction.
+  - name: int_customer_financial_activity
+    description: Committed finance release joined to the current identity mapping at customer grain, plus anonymous and unmapped totals.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [attribution_status, customer_key]
+    columns:
+      - name: attribution_status
+        description: Mapped customer, unresolved loyalty, or anonymous POS activity.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [mapped, unmapped, anonymous]
+      - name: refund_adjusted_spend
+        description: Historical sales less recognized refunds.

@@ -320,6 +320,7 @@ def load_all(
     require_pos: bool = True,
     require_silver: bool = False,
     restated_dates: Iterable[date] = (),
+    require_pos_publication: bool = False,
 ) -> dict[str, int]:
     if require_pos:
         missing = missing_returns_dates(iceberg_dir, restated_dates)
@@ -331,11 +332,32 @@ def load_all(
                 "python -m ingestion.batch.generate_pos_returns_parquet --date <day> "
                 "--pos-dir <iceberg>/bronze/pos_transactions --output-dir <iceberg>/bronze/pos_returns"
             )
+    manifest_path = iceberg_dir / "bronze" / "pos_loyalty_ids" / _MANIFEST
+    sales_root = iceberg_dir / "bronze" / "pos_transactions"
+    returns_root = iceberg_dir / "bronze" / "pos_returns"
+    run_id = None
+    if require_pos_publication:
+        from spark.identity_resolution.pos_loyalty import (
+            delivery_sources,
+            parse_manifest,
+            source_dates,
+            validate_delivery,
+        )
+
+        manifest = parse_manifest(json.loads(manifest_path.read_text(encoding="utf-8")))
+        sources = delivery_sources(str(sales_root), str(returns_root))
+        run_id = validate_delivery(manifest, sources)
+        sales = [sales_root / path for path in sorted(sources["sales"])]
+        returns = [returns_root / path for path in sorted(sources["returns"])]
+    else:
+        sales = _glob_parquet(iceberg_dir, _POS_GLOB)
+        returns = _glob_parquet(iceberg_dir, _POS_RETURNS_GLOB)
     duckdb = _require_duckdb()
     duckdb_path.parent.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect(str(duckdb_path))
     counts: dict[str, int] = {}
     try:
+        con.begin()
         counts["silver.inventory_hourly"] = _load_hourly(
             con, iceberg_dir, required=require_silver
         )
@@ -347,16 +369,31 @@ def load_all(
             con,
             "bronze",
             "pos_transactions",
-            _glob_parquet(iceberg_dir, _POS_GLOB),
+            sales,
             required=require_pos,
         )
         counts["bronze.pos_returns"] = _load_table(
             con,
             "bronze",
             "pos_returns",
-            _glob_parquet(iceberg_dir, _POS_RETURNS_GLOB),
+            returns,
             required=require_pos,
         )
+        if run_id is not None:
+            current = parse_manifest(json.loads(manifest_path.read_text(encoding="utf-8")))
+            if validate_delivery(current, delivery_sources(str(sales_root), str(returns_root))) != run_id:
+                raise ValueError("POS delivery changed during DuckDB load")
+            last_sale_date = max(source_dates(sources["sales"]), default=None)
+            coverage_key = int(last_sale_date.replace("-", "")) if last_sale_date else None
+            con.execute(
+                "create or replace table bronze.pos_finance_delivery as "
+                "select cast(? as varchar) as source_delivery_id, "
+                "cast(? as integer) as coverage_through_date_key",
+                [run_id, coverage_key],
+            )
+        else:
+            con.execute("drop table if exists bronze.pos_finance_delivery")
+        con.commit()
     finally:
         con.close()
     return counts
@@ -385,6 +422,10 @@ def parse_args() -> argparse.Namespace:
         "--allow-empty-pos",
         action="store_true",
         help="Do not fail when POS Parquet is missing.",
+    )
+    p.add_argument(
+        "--require-pos-publication", action="store_true",
+        help="Validate the committed sales and returns delivery before and after loading.",
     )
     p.add_argument(
         "--require-silver",
@@ -428,6 +469,7 @@ def main() -> int:
             require_pos=not args.allow_empty_pos,
             require_silver=args.require_silver,
             restated_dates=restated,
+            require_pos_publication=args.require_pos_publication,
         )
     except (FileNotFoundError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

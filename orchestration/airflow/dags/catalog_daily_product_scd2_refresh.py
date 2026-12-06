@@ -21,6 +21,7 @@ from row_count_reconciliation import (
     reconcile_gold_row_counts_task,
     save_row_count_baseline_task,
 )
+from pos_delivery import pos_delivery_check
 from wap_publish import DIM_PRODUCT_TABLES, clone_dim_product_task, publish_dim_product_task
 
 WAP_VARS = '{"wap_phase": "pending"}'
@@ -123,6 +124,9 @@ with DAG(
     on_success_callback=on_dag_success,
     on_failure_callback=on_dag_failure,
 ) as dag:
+    pin_pos_delivery = pos_delivery_check("pin_pos_delivery")
+    verify_pos_delivery = pos_delivery_check("verify_pos_delivery", after_read=True)
+
     metadata_start = PythonOperator(
         task_id="metadata_start",
         python_callable=on_dag_start,
@@ -142,7 +146,7 @@ with DAG(
 
     test_dim_product = BashOperator(
         task_id="dbt_test_dim_product",
-        bash_command=dbt_task_bash(f"test --select {SELECT} --vars '{WAP_VARS}'"),
+        bash_command=dbt_task_bash(f"test --indirect-selection buildable --select {SELECT} --vars '{WAP_VARS}'"),
     )
 
     row_count_reconcile = PythonOperator(
@@ -163,10 +167,12 @@ with DAG(
 
     (
         metadata_start
+        >> pin_pos_delivery
         >> clone_dim_product
         >> refresh_dim_product
         >> test_dim_product
         >> row_count_reconcile
+        >> verify_pos_delivery
         >> publish_dim_product
         >> save_baseline
     )

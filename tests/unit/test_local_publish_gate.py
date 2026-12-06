@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import re
 from pathlib import Path
 
 import duckdb
@@ -140,8 +139,10 @@ class TestRowCountGate:
 class TestStackWiring:
     def test_pending_vars_come_from_the_dag_plugin(self):
         assert "from orchestration.airflow.plugins.pos_restatement import pos_dbt_vars" in _STACK
-        pending_uses = re.findall(r"'--vars', \(Get-PendingDbtVars\)", _STACK)
-        assert len(pending_uses) == 3  # iceberg pending run + both pending audits
+        audit = _STACK.split("function Invoke-AuditAndPublishLocal {", 1)[1].split("\nfunction ", 1)[0]
+        assert "$vars = Get-PendingDbtVars" in audit
+        assert "'test', '--profiles-dir', '.', '--target', 'local', '--vars', $vars" in audit
+        assert "'--vars', (Get-PendingDbtVars), '--exclude'" in _STACK
         assert "'restate_empty_dates': empty" in _STACK
 
     def test_restatement_skips_the_pos_generator(self):
@@ -151,12 +152,16 @@ class TestStackWiring:
         assert "-Task pos-parquet -RestateFrom $RestateFrom -RestateTo $RestateTo" in _STACK
 
     def test_gate_runs_before_publish_and_baseline_after(self):
-        for task in ('"quality" {', '"all" {'):
-            body = _STACK.split(task, 1)[1]
-            gate = body.index("Invoke-RowCountGateLocal")
-            publish = body.index("Invoke-WapPublishLocal")
-            save = body.index("Save-RowCountBaselineLocal")
-            assert gate < publish < save, task
+        audit = _STACK.split("function Invoke-AuditAndPublishLocal {", 1)[1].split("\nfunction ", 1)[0]
+        test = audit.index("Invoke-ProjectDbt $testArgs")
+        gate = audit.index("Invoke-RowCountGateLocal")
+        publish = audit.index("Invoke-WapPublishLocal")
+        save = audit.index("Save-RowCountBaselineLocal")
+        assert test < gate < publish < save
+        assert "@('finance', 'marketing', 'catalog')" in audit
+        assert audit.index('if ($publishScope -eq "marketing")') < test
+        assert "'int_customer_financial_activity', 'int_rfm_scoring'" in audit
+        assert 'Invoke-AuditAndPublishLocal -Scope "all"' in _STACK
 
     def test_checked_command_uses_the_exit_code_not_stderr(self):
         body = _STACK.split("function Invoke-CheckedCommand {", 1)[1].split("\nfunction ", 1)[0]
@@ -173,8 +178,11 @@ class TestStackWiring:
     def test_quality_scope_publishes_only_that_dag(self):
         assert 'throw "-Scope is only valid with -Task quality."' in _STACK
         quality = _STACK.split('Pipeline "local_quality"', 1)[1].split('Pipeline "local_e2e"', 1)[0]
-        assert "Get-ScopeTestArgs -Scope $Scope" in quality
-        assert "Invoke-RowCountGateLocal -Scope $Scope" in quality
-        assert "Invoke-WapPublishLocal -Scope $Scope" in quality
+        assert "Invoke-AuditAndPublishLocal -Scope $Scope" in quality
+        audit = _STACK.split("function Invoke-AuditAndPublishLocal {", 1)[1].split("\nfunction ", 1)[0]
+        assert "else { @($Scope) }" in audit
+        assert "Get-ScopeTestArgs -Scope $publishScope" in audit
+        assert "Invoke-RowCountGateLocal -Scope $publishScope" in audit
+        assert "Invoke-WapPublishLocal -Scope $publishScope" in audit
         publish = _STACK.split("function Invoke-WapPublishLocal {", 1)[1].split("\nfunction ", 1)[0]
         assert "WAP_TABLES if scope == 'all' else WAP_SCOPES[scope]" in publish

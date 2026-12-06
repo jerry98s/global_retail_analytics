@@ -69,6 +69,8 @@ semantic_models:
     measures:
       - name: net_revenue
         agg: sum
+      - name: net_sales_after_returns
+        agg: sum
       - name: gross_revenue
         agg: sum
       - name: gross_margin

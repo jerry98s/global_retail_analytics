@@ -15,8 +15,9 @@ GraphFrames connected components, and writes:
 
 POS input is the committed loyalty-id manifest
 (``ingestion/batch/extract_pos_loyalty_ids.py``). The job reads only the
-files that manifest names. A POS date the manifest does not cover fails the
-run before any identity table is written.
+immutable files named by that manifest and verifies their checksums before
+writing identity. A complete older manifest remains usable while the next
+one is in preparation.
 
 The business rules live in ``graph_logic.py`` and are shared with the dbt
 seed fixture generator — this job mirrors them in DataFrame/GraphFrames
@@ -51,7 +52,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 from pyspark.sql import Column, DataFrame, SparkSession
@@ -68,13 +69,11 @@ try:
         write_inventory_coverage,
     )
     from .pos_loyalty import (
-        local_partition_dates,
         local_path,
         parse_manifest,
-        partition_dates_from_names,
         pos_data_path_beside,
-        require_committed_coverage,
         resolve_files,
+        verify_committed_files,
     )
 except ImportError:
     from canonical_events import log_stage, promote_events
@@ -87,13 +86,11 @@ except ImportError:
         write_inventory_coverage,
     )
     from pos_loyalty import (
-        local_partition_dates,
         local_path,
         parse_manifest,
-        partition_dates_from_names,
         pos_data_path_beside,
-        require_committed_coverage,
         resolve_files,
+        verify_committed_files,
     )
 
 try:  # package import in tests; script import under spark-submit
@@ -477,25 +474,6 @@ def _hadoop_fs(spark: SparkSession, uri: str):
     return path, path.getFileSystem(spark._jsc.hadoopConfiguration())
 
 
-def _hadoop_partition_dates(spark: SparkSession, uri: str) -> set[str]:
-    path, fs = _hadoop_fs(spark, uri)
-    if not fs.exists(path):
-        return set()
-    names = [
-        status.getPath().getName()
-        for status in fs.listStatus(path)
-        if status.isDirectory()
-    ]
-    return partition_dates_from_names(names)
-
-
-def _partition_dates(spark: SparkSession, uri: str) -> set[str]:
-    local = local_partition_dates(uri)
-    if local is not None:
-        return local
-    return _hadoop_partition_dates(spark, uri)
-
-
 def _hadoop_text(spark: SparkSession, uri: str) -> str | None:
     path, fs = _hadoop_fs(spark, uri)
     if not fs.exists(path):
@@ -520,20 +498,28 @@ def _read_manifest(spark: SparkSession, loyalty_path: str) -> dict | None:
 
 
 def pin_loyalty(spark: SparkSession, loyalty_path: str) -> list[str]:
-    """Files committed by the current manifest.
-
-    Called before the job writes anything. A POS date the manifest does not
-    cover raises, so the previous identity tables stay as they are.
-    """
+    """Read the pointer once and verify the pinned files before any writes."""
     manifest = _read_manifest(spark, loyalty_path)
-    pos_path = pos_data_path_beside(loyalty_path)
-    if pos_path:
-        require_committed_coverage(_partition_dates(spark, pos_path), manifest)
-    elif manifest is None:
-        raise ValueError(f"loyalty extract has no committed manifest: {loyalty_path}")
     if manifest is None:
-        return []
-    return resolve_files(loyalty_path, manifest)
+        raise ValueError(f"POS loyalty input unavailable: no committed manifest at {loyalty_path}")
+    # Benchmarks use a deliberately non-production path and legacy file list.
+    if manifest["run_id"] == "benchmark" and local_path(loyalty_path) and not pos_data_path_beside(loyalty_path):
+        return resolve_files(loyalty_path, manifest)
+    paths = verify_committed_files(loyalty_path, manifest)
+    through = max(manifest["dates"], default=None)
+    expected_day = datetime.now(timezone.utc).date() - timedelta(days=1)
+    stale = through is not None and date.fromisoformat(through) < expected_day
+    print(json.dumps({
+        "stage": "pos_loyalty_input",
+        "status": "complete_stale" if stale else "complete",
+        "run_id": manifest["run_id"],
+        "source_batch_id": manifest["source_batch_id"],
+        "coverage_through": through,
+        "published_at": manifest["published_at"],
+        "file_count": len(paths),
+        "extract_rows": sum(entry["row_count"] for entry in manifest["files"]),
+    }), flush=True)
+    return paths
 
 
 def _file_bytes(spark: SparkSession, uri: str) -> int:
@@ -563,8 +549,8 @@ def main() -> None:
         raise ValueError('--kafka-bootstrap-servers is required when inventory coverage is written')
     client_properties = kafka_client_properties(args.kafka_security_protocol, args.kafka_sasl_mechanism)
     acknowledged_loss = parse_acknowledged_loss(args.acknowledge_kafka_loss, args.inventory_partitions)
-    # Pin the loyalty manifest before any write. A gap fails this run and
-    # leaves the previous identity tables in place.
+    # Pin before any write so unavailable or corrupted input leaves the
+    # previous identity tables in place.
     loyalty_files = pin_loyalty(spark, args.pos_loyalty_path) if run_identity else []
     # One run id for every export this mode writes, so dbt can check it combined one run.
     run_id = new_run_id()

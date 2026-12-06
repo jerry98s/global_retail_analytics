@@ -1,7 +1,8 @@
 {{ config(materialized='table') }}
 
 /*
-  RFM scoring by customer_key from confirmed POS transactions only.
+  RFM scoring by customer_key from committed POS activity. Monetary scoring
+  uses recognized sales before refunds to preserve the existing segment policy.
 
   Online checkout observations are not revenue until reconciled to a POS
   transaction (int_order_reconciliation), so they are not in monetary_value
@@ -14,37 +15,22 @@
   keys that leave the identity graph must leave this table.
 */
 
-with pos_sales as (
+with scored as (
     select
-        i.customer_key,
-        max(p.transaction_date) as last_purchase_date,
-        count(distinct p.transaction_id) as frequency_orders,
-        cast(sum(p.net_revenue) as decimal(18, 2)) as monetary_value
-    from {{ ref('stg_pos_transactions') }} p
-    join {{ ref('int_identity_resolution') }} i
-      on i.identifier_type = 'loyalty_id'
-     and i.identifier_value = p.loyalty_id
-    where not coalesce(p.is_voided, false)
-    group by i.customer_key
-),
-
-as_of as (
-    select max(transaction_date) as as_of_date
-    from {{ ref('stg_pos_transactions') }}
-    where not coalesce(is_voided, false)
-),
-
-scored as (
-    select
-        s.customer_key,
-        {{ datediff_unit('day', 's.last_purchase_date', 'a.as_of_date') }} as recency_days,
-        s.frequency_orders,
-        s.monetary_value,
-        ntile(5) over (order by s.last_purchase_date asc, s.customer_key) as r_score,
-        ntile(5) over (order by s.frequency_orders asc, s.customer_key) as f_score,
-        ntile(5) over (order by s.monetary_value asc, s.customer_key) as m_score
-    from pos_sales s
-    cross join as_of a
+        customer_key,
+        {{ datediff_unit('day', 'last_purchase_date', 'finance_last_purchase_date') }} as recency_days,
+        purchase_frequency as frequency_orders,
+        cast(sales_before_refunds as decimal(18, 2)) as monetary_value,
+        sales_before_refunds,
+        recognized_refund_amount,
+        refund_adjusted_spend,
+        purchase_frequency,
+        last_purchase_date,
+        ntile(5) over (order by last_purchase_date asc, customer_key) as r_score,
+        ntile(5) over (order by purchase_frequency asc, customer_key) as f_score,
+        ntile(5) over (order by sales_before_refunds asc, customer_key) as m_score
+    from {{ ref('int_customer_financial_activity') }}
+    where attribution_status = 'mapped' and purchase_frequency > 0
 )
 
 select
@@ -52,6 +38,11 @@ select
     recency_days,
     frequency_orders,
     monetary_value,
+    sales_before_refunds,
+    recognized_refund_amount,
+    refund_adjusted_spend,
+    purchase_frequency,
+    last_purchase_date,
     r_score,
     f_score,
     m_score,

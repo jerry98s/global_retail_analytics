@@ -78,7 +78,7 @@ uv sync --group dev
  can start in either order; a restart resumes from committed offsets.
 - Kafka host: `127.0.0.1:9092`. Flink UI: `http://localhost:8082`.
 - Prefer `.\.venv\Scripts\python.exe` / `dbt.exe` (stack script uses `.venv`).
-- `-Task quality`: `dbt test` + row-count gate (the Gold WAP audit, one baseline per owning DAG, saved after publish; pass `-AcknowledgeShrink <schema.table>` for an expected shrink) + GE `silver_events_local` (Silver event contract) + `pytest tests/unit`. `-Scope finance|marketing|catalog` runs that DAG's tests, gate and publish only, so a blocked scope does not stop the others. `-Task all` always publishes every scope.
+- `-Task quality`: audit and publish Finance, refresh Marketing's financial models from the committed Finance release, then audit and publish Marketing and Catalog. Each scope saves its row-count baseline after publish. Pass `-AcknowledgeShrink <schema.table>` for an expected shrink. The run also checks Silver with GE and runs `pytest tests/unit`. `-Scope finance|marketing|catalog` limits Gold audit and publish to one owner.
 - `-Task replay`: Spark and dbt twice over the same Bronze, POS file and date, then `scripts/local/replay_check.py` compares fingerprints of the Spark exports, Customer 360 models and pending Gold. It never publishes. Keep producers idle and finish the same calendar day. Follow with `tests/integration/verify_customer_360.py` on pending Gold.
 - POS restatement: pass `-RestateFrom`/`-RestateTo` to both `-Task dbt` and `-Task quality` (validated by the DAG's `pos_restatement` plugin). A day whose corrected file has no lines must also be listed in `-RestateEmptyDates`, or the audit blocks.
 - Identity graph (ADR-010): `-Task spark` runs the GraphFrames job in the
@@ -157,6 +157,9 @@ live on `main`.
 - Facts join `dim_product` as of their business date through
   `product_versions()` / `product_as_of()`, never on `is_current` (ADR-016).
 - Gate PII with `marketing_consent`.
+- Finance publishes `loyalty_purchase_daily`, `loyalty_refunds_daily` and
+  `control.pos_financial_publication` together with its candidate facts.
+  Marketing applies the current identity map to that live release (ADR-018).
 - Event contract changes bump `schema_version` (`ingestion/schemas/`).
 - POS lands as Parquet in Bronze; there is no POS Kafka topic.
 

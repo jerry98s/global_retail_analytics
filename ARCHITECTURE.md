@@ -114,7 +114,9 @@ flowchart LR
 
     INT["intermediate.*<br/>identity · sessions · RFM"]
 
-    FIN["finance.* · marketing.*"]
+    FIN["finance facts"]
+    LOYALTY["Published daily loyalty finance<br/>purchases · refunds · release control"]
+    MKT["marketing.* · Customer 360"]
 
   end
 
@@ -177,6 +179,9 @@ flowchart LR
   EXT --> STG --> INT
 
   INT --> FIN
+  FIN --> LOYALTY --> MKT
+  INT --> MKT
+  MKT --> SV
 
   FIN --> SV
 
@@ -216,7 +221,9 @@ uses Spark's events for hours Spark has covered and Flink's hours after that
 (ADR-012).
 The Spark GraphFrames job (ADR-010) writes `silver.identity_resolution`,
 `silver.identity_edges`, `silver.loyalty_link_claims` and
-`silver.device_session_associations` hourly from bronze clickstream + POS.
+`silver.device_session_associations` hourly from canonical clickstream and the
+committed POS loyalty-ID extract. The immutable extract lists each business
+date and its files with integrity metadata.
 Only verified account-to-loyalty logins merge customers; devices never do
 (ADR-003).
 
@@ -228,9 +235,14 @@ Clickstream has no separate silver table — bronze feeds dbt directly.
 
 via Spectrum over S3). Finance on **daily** batch; Customer 360 on **hourly** batch.
 Gold marts ship with Write-Audit-Publish ([ADR-009](docs/decisions/ADR-009-write-audit-publish.md)):
-live Gold is cloned into `finance_pending` / `marketing_pending` /
-`summary_pending`, dbt rebuilds tables there, dbt tests audit the pending
-copies, and an atomic rename promotes the DAG-owned set to live only on success.
+live Gold is cloned into the appropriate pending schemas. dbt builds and audits
+the candidates, and one transaction publishes the owning DAG's tables.
+The daily Finance publish includes the sales and returns facts, their
+loyalty-level daily aggregates and `control.pos_financial_publication`.
+The hourly Marketing transform reads the committed finance release and remaps
+its loyalty IDs through the current identity graph. The finance coverage date
+and publication time travel with those measures through Customer 360.
+See [ADR-018](docs/decisions/ADR-018-loyalty-finance-publication.md).
 `marketing.dim_product` is catalog-owned; warehouse facts join the live table
 as of each row's business date ([ADR-016](docs/decisions/ADR-016-scd2-as-of-product-joins.md)).
 A failing run never touches the tables consumers read.

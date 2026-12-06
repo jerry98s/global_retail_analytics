@@ -10,6 +10,8 @@ erDiagram
     DIM_DATE ||--o{ FACT_RETURNS : "date_key"
     DIM_DATE ||--o{ FACT_INVENTORY_SNAPSHOT : "snapshot_date_key"
     DIM_DATE ||--o{ FACT_CUSTOMER_SESSION : "session_date_key"
+    DIM_DATE ||--o{ LOYALTY_PURCHASE_DAILY : "date_key"
+    DIM_DATE ||--o{ LOYALTY_REFUNDS_DAILY : "date_key"
 
     DIM_STORE ||--o{ FACT_SALES : "store_key"
     DIM_STORE ||--o{ FACT_RETURNS : "store_key"
@@ -69,6 +71,14 @@ erDiagram
       varchar rfm_segment
       decimal churn_risk_score
       decimal total_lifetime_value
+      decimal sales_before_refunds
+      decimal recognized_refund_amount
+      decimal refund_adjusted_spend
+      bigint purchase_frequency
+      date last_purchase_date
+      varchar finance_release_id
+      int finance_coverage_through_date_key
+      timestamp finance_published_at
       boolean marketing_consent
       boolean analytics_consent
       timestamp last_updated_at
@@ -88,6 +98,7 @@ erDiagram
       varchar product_id
       int store_key FK
       int customer_key FK
+      varchar loyalty_id
       varchar transaction_id PK
       tinyint line_item_number PK
       int quantity_sold
@@ -111,6 +122,7 @@ erDiagram
       varchar return_id PK
       int return_line_number PK
       varchar original_transaction_id
+      varchar original_loyalty_id
       int original_line_item_number
       int quantity_returned
       decimal refund_amount
@@ -119,6 +131,32 @@ erDiagram
       boolean is_refund_recognized
       varchar reason_code
       timestamp processed_at
+    }
+
+    LOYALTY_PURCHASE_DAILY {
+      int date_key PK,FK
+      varchar loyalty_id PK
+      bigint transaction_count
+      bigint units_sold
+      decimal gross_revenue
+      decimal net_revenue
+      decimal gross_margin
+    }
+
+    LOYALTY_REFUNDS_DAILY {
+      int date_key PK,FK
+      varchar loyalty_id PK
+      bigint refund_transaction_count
+      bigint units_returned
+      decimal refund_amount
+    }
+
+    POS_FINANCIAL_PUBLICATION {
+      varchar finance_release_id PK
+      varchar source_delivery_id
+      int coverage_through_date_key
+      int last_purchase_date_key
+      timestamp published_at
     }
 
     FACT_INVENTORY_SNAPSHOT {
