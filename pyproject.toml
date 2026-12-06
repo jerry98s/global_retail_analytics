@@ -20,6 +20,7 @@ dev = [
     "confluent-kafka>=2.3",
     "dbt-metricflow[dbt-duckdb]==0.15.0",
     "metricflow==0.213.0",
+    "fastavro==1.12.2",
 ]
 
 [tool.pytest.ini_options]

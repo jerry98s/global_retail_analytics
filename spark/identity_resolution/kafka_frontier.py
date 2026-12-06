@@ -1,19 +1,19 @@
 """Per-partition Kafka completeness for one daily inventory canonicalization.
 
-The daily Spark run asks Kafka where each partition stood at the cutoff, then
-checks that the pinned Bronze snapshot holds every offset up to that point.
+The daily Spark run samples read-committed Kafka end offsets before it pins
+Bronze, then checks that the pinned snapshot holds every required offset.
 ``assess_coverage`` is pure so the rule is tested without Kafka or Spark.
 A partition Bronze has never captured still gets a row.
 """
 from __future__ import annotations
 
-import calendar
 import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 COMPLETE = "COMPLETE"
 INCOMPLETE = "INCOMPLETE"
+LOSS_ACCEPTED = "LOSS_ACCEPTED"
 
 
 def hour_key(moment: datetime) -> int:
@@ -40,41 +40,34 @@ def target_hour_exclusive(run_started: datetime, watermark_seconds: int, latenes
 
 @dataclass(frozen=True)
 class PartitionFrontier:
-    """Kafka's view of one partition at the cutoff. None means Kafka has no partition."""
+    """Kafka's beginning and exclusive end offsets sampled before Bronze is pinned."""
     partition: int
     earliest_retained: int | None
-    offset_at_cutoff: int | None
+    sampled_end_offset: int | None
 
 
 @dataclass(frozen=True)
 class PartitionStat:
     """Bronze offsets inside the required range.
 
-    successor is the next present record after the first gap.
     present_before_retained counts offsets below Kafka's earliest retained
     offset, the only copy of those records once Kafka has deleted them.
     """
     partition: int
     present_count: int
     captured_end_offset: int | None
-    earliest_successor_ts: datetime | None
     present_before_retained: int = 0
 
 
-def _bounds(
-    frontier: PartitionFrontier | None, previous_end: int | None, acknowledge_loss: bool = False
-) -> tuple[int, int] | None:
-    """Required ``[start, end)``: from the published end (Kafka's earliest on the first run) to the cutoff.
-
-    Only an acknowledged loss starts at Kafka's earliest retained offset when
-    the published end is older, so expired offsets are otherwise still required.
-    """
-    if frontier is None or frontier.earliest_retained is None or frontier.offset_at_cutoff is None:
+def _bounds(frontier: PartitionFrontier | None, previous_end: int | None) -> tuple[int, int] | None:
+    """Required ``[start, end)``, from the published end or the original offset zero."""
+    if frontier is None or frontier.earliest_retained is None or frontier.sampled_end_offset is None:
         return None
-    start = frontier.earliest_retained if previous_end is None else previous_end
-    if acknowledge_loss:
-        start = max(start, frontier.earliest_retained)
-    return start, max(frontier.offset_at_cutoff, start)
+    start = 0 if previous_end is None else previous_end
+    end = frontier.sampled_end_offset
+    if end < max(start, frontier.earliest_retained):
+        return None
+    return start, end
 
 
 def lost_offset_count(frontier: PartitionFrontier, start: int, end: int, stat: PartitionStat) -> int:
@@ -93,47 +86,42 @@ def assess_coverage(
     previous_end_offsets: dict[int, int],
     previous_closed_hour: int | None,
     target: datetime,
-    lateness_seconds: int,
     run_id: str,
     bronze_snapshot_id: int | None,
     topic: str,
     acknowledged_loss: frozenset[int] = frozenset(),
+    historical_loss_accepted: bool = False,
 ) -> tuple[list[dict], dict]:
     """One coverage row per expected partition, plus the one-row cutoff summary.
 
-    Every partition must be complete for the cutoff to reach ``target``. A gap
-    whose next Bronze record has a timestamp pulls the cutoff back to that
-    time minus the lateness allowance. A gap with no later Bronze record
-    (Bronze is behind Kafka's frontier) holds the previously published cutoff,
-    and so do offsets Kafka deleted before Bronze captured them, until the
-    partition is in ``acknowledged_loss``. The cutoff never moves backwards.
+    Every partition must be complete to advance the cutoff. Kafka timestamps
+    cannot prove the event times of missing records. The only permitted waiver
+    is for offsets already expired from Kafka in an acknowledged partition.
     """
     rows: list[dict] = []
-    limits: list[datetime] = []
-    hold_previous = False
     for partition in range(expected_partitions):
         frontier = frontiers.get(partition)
         previous_end = previous_end_offsets.get(partition)
-        bounds = _bounds(frontier, previous_end, partition in acknowledged_loss)
-        stat = stats.get(partition, PartitionStat(partition, 0, None, None))
+        bounds = _bounds(frontier, previous_end)
+        stat = stats.get(partition, PartitionStat(partition, 0, None))
+        expired_end = None
+        expired_missing = 0
         if bounds is None:
             missing: int | None = None
             start = previous_end
             end = captured = None
             status = INCOMPLETE
-            hold_previous = True
         else:
             start, end = bounds
             missing = (end - start) - stat.present_count
-            if missing < 0:
-                missing = 0
+            expired_end = min(frontier.earliest_retained, end)
+            expired_missing = lost_offset_count(frontier, start, end, stat)
+            waived = expired_missing if partition in acknowledged_loss else 0
             captured = stat.captured_end_offset
-            status = COMPLETE if missing == 0 else INCOMPLETE
-            if missing:
-                if lost_offset_count(frontier, start, end, stat) or stat.earliest_successor_ts is None:
-                    hold_previous = True
-                else:
-                    limits.append(stat.earliest_successor_ts)
+            if missing != waived:
+                status = INCOMPLETE
+            else:
+                status = LOSS_ACCEPTED if waived else COMPLETE
         rows.append({
             "inventory_run_id": run_id,
             "bronze_snapshot_id": bronze_snapshot_id,
@@ -144,23 +132,21 @@ def assess_coverage(
             "captured_end_offset": captured,
             "missing_offset_count": missing,
             "coverage_status": status,
+            # The Iceberg coverage schema keeps the existing columns. The
+            # immutable frontier keeps the expired span and confirmed loss count.
+            "expired_end_offset": expired_end,
+            "expired_missing_offset_count": expired_missing,
         })
 
     target_key = hour_key(target)
     incomplete = sum(1 for row in rows if row["coverage_status"] == INCOMPLETE)
     if incomplete == 0:
-        closed: int | None = target_key
-        overall = COMPLETE
+        closed: int | None = max(target_key, previous_closed_hour or target_key)
+        accepted = historical_loss_accepted or any(row["coverage_status"] == LOSS_ACCEPTED for row in rows)
+        overall = LOSS_ACCEPTED if accepted else COMPLETE
     else:
         overall = INCOMPLETE
-        if hold_previous or not limits:
-            closed = previous_closed_hour
-        else:
-            earliest = min(limits) - timedelta(seconds=lateness_seconds)
-            closed = hour_key(earliest.replace(minute=0, second=0, microsecond=0))
-            closed = min(closed, target_key)
-            if previous_closed_hour is not None and closed < previous_closed_hour:
-                closed = previous_closed_hour
+        closed = previous_closed_hour
     summary = {
         "inventory_run_id": run_id,
         "bronze_snapshot_id": bronze_snapshot_id,
@@ -175,35 +161,65 @@ def assess_coverage(
 def proven_end_offsets(rows: list[dict]) -> dict[int, int]:
     """Where the next run's required range starts, per partition.
 
-    A complete partition is proven through its required end. An incomplete
-    one is proven only through its start, so the next run checks the gap again.
+    An accounted partition advances through its required end. An incomplete
+    one stays at its start, so the next run checks the gap again.
     """
     ends: dict[int, int] = {}
     for row in rows:
-        offset = row["required_end_offset"] if row["coverage_status"] == COMPLETE else row["required_start_offset"]
+        complete = row["coverage_status"] in {COMPLETE, LOSS_ACCEPTED}
+        offset = row["required_end_offset"] if complete else row["required_start_offset"]
         if offset is not None:
             ends[int(row["kafka_partition"])] = int(offset)
     return ends
 
 
-def frontier_document(summary: dict, rows: list[dict]) -> dict:
+def frontier_document(summary: dict, rows: list[dict], previous_losses: list[dict] | None = None) -> dict:
     """The run's frontier as written beside its exports and promoted after publish."""
+    losses = list(previous_losses or [])
+    for row in rows:
+        if row["coverage_status"] == LOSS_ACCEPTED:
+            losses.append({
+                "inventory_run_id": row["inventory_run_id"],
+                "bronze_snapshot_id": row["bronze_snapshot_id"],
+                "kafka_topic": row["kafka_topic"],
+                "kafka_partition": row["kafka_partition"],
+                "start_offset": row["required_start_offset"],
+                "end_offset_exclusive": row["expired_end_offset"],
+                "missing_offset_count": row["expired_missing_offset_count"],
+            })
     return {
         "inventory_run_id": summary["inventory_run_id"],
         "closed_hour_exclusive": summary["closed_hour_exclusive"],
         "end_offsets": {str(partition): offset for partition, offset in sorted(proven_end_offsets(rows).items())},
+        "acknowledged_retention_losses": losses,
     }
 
 
-def parse_frontier(text: str) -> tuple[str, int | None, dict[int, int]]:
-    """Run id, closed hour and proven end offsets from a frontier document."""
+@dataclass(frozen=True)
+class PublishedFrontier:
+    run_id: str
+    closed_hour_exclusive: int | None
+    end_offsets: dict[int, int]
+    acknowledged_retention_losses: list[dict]
+
+
+def _parse_published_frontier(text: str) -> PublishedFrontier:
     document = json.loads(text)
     run_id = document["inventory_run_id"]
     if not isinstance(run_id, str) or not run_id:
         raise ValueError("Frontier document has no inventory_run_id")
     closed = document["closed_hour_exclusive"]
     ends = {int(partition): int(offset) for partition, offset in document["end_offsets"].items()}
-    return run_id, None if closed is None else int(closed), ends
+    losses = document.get("acknowledged_retention_losses", [])
+    if not isinstance(losses, list) or any(not isinstance(loss, dict) for loss in losses):
+        raise ValueError("Invalid acknowledged_retention_losses in inventory frontier")
+    return PublishedFrontier(run_id, None if closed is None else int(closed), ends, losses)
+
+
+def parse_frontier(text: str) -> tuple[str, int | None, dict[int, int]]:
+    """Run id, closed hour and proven end offsets from a frontier document."""
+    frontier = _parse_published_frontier(text)
+    return frontier.run_id, frontier.closed_hour_exclusive, frontier.end_offsets
 
 
 def parse_acknowledged_loss(value: str | None, partitions: int) -> frozenset[int]:
@@ -217,13 +233,6 @@ def parse_acknowledged_loss(value: str | None, partitions: int) -> frozenset[int
             raise ValueError(f"Acknowledged partition {partition} is outside 0..{partitions - 1}")
         acknowledged.add(partition)
     return frozenset(acknowledged)
-
-
-def _millis(moment: datetime) -> int:
-    from datetime import timezone
-    if moment.tzinfo is not None:
-        moment = moment.astimezone(timezone.utc).replace(tzinfo=None)
-    return int(calendar.timegm(moment.timetuple()) * 1000)
 
 
 def kafka_client_properties(security_protocol: str, sasl_mechanism: str) -> dict[str, str]:
@@ -245,55 +254,51 @@ def kafka_client_properties(security_protocol: str, sasl_mechanism: str) -> dict
 
 
 def read_frontiers(
-    spark, brokers: str, topic: str, cutoff: datetime, partitions: int, client_properties: dict[str, str]
+    spark, brokers: str, topic: str, partitions: int, client_properties: dict[str, str]
 ) -> dict[int, PartitionFrontier]:
-    """Kafka beginning offset and the offset at ``cutoff`` for each expected partition.
+    """Sample Kafka beginning and read-committed end offsets for every partition.
 
     Uses the Kafka client on the Spark classpath (``spark-sql-kafka``), so the
-    same code runs in the local image and on EMR. An offset with no timestamp
-    at or after the cutoff means the whole retained log is already before it.
+    same code runs in the local image and on EMR. Read isolation matches Bronze.
     """
+    if partitions <= 0:
+        raise ValueError("Expected a positive inventory partition count")
     jvm = spark._jvm
     props = jvm.java.util.Properties()
     props.put("bootstrap.servers", brokers)
     for key, value in client_properties.items():
         props.put(key, value)
-    props.put("group.id", f"inventory-coverage-{_millis(cutoff)}")
     props.put("enable.auto.commit", "false")
+    props.put("allow.auto.create.topics", "false")
+    props.put("isolation.level", "read_committed")
     props.put("key.deserializer", "org.apache.kafka.common.serialization.ByteArrayDeserializer")
     props.put("value.deserializer", "org.apache.kafka.common.serialization.ByteArrayDeserializer")
     consumer = jvm.org.apache.kafka.clients.consumer.KafkaConsumer(props)
     try:
+        actual = sorted(int(info.partition()) for info in consumer.partitionsFor(topic))
+        if actual != list(range(partitions)):
+            raise RuntimeError(
+                f"Inventory coverage cannot verify {topic}: expected partitions 0..{partitions - 1}, "
+                f"Kafka returned {actual}"
+            )
         topic_partition = jvm.org.apache.kafka.common.TopicPartition
         assigned = jvm.java.util.ArrayList()
         handles = []
-        for partition in range(partitions):
+        for partition in actual:
             handle = topic_partition(topic, partition)
             handles.append(handle)
             assigned.add(handle)
         consumer.assign(assigned)
         beginnings = consumer.beginningOffsets(assigned)
         ends = consumer.endOffsets(assigned)
-        stamps = jvm.java.util.HashMap()
-        millis = _millis(cutoff)
-        for handle in handles:
-            stamps.put(handle, jvm.java.lang.Long.valueOf(millis))
-        found = consumer.offsetsForTimes(stamps)
         frontiers = {}
         for handle in handles:
             begin = beginnings.get(handle)
             end = ends.get(handle)
-            at = found.get(handle)
-            if at is not None:
-                offset_at = int(at.offset())
-            elif end is not None:
-                offset_at = int(end)
-            else:
-                offset_at = None
             frontiers[int(handle.partition())] = PartitionFrontier(
                 int(handle.partition()),
                 None if begin is None else int(begin),
-                offset_at,
+                None if end is None else int(end),
             )
         return frontiers
     finally:
@@ -301,14 +306,13 @@ def read_frontiers(
 
 
 def bronze_partition_stats(
-    raw, bounds: dict[int, tuple[int, int]], retained: dict[int, int]
+    raw, topic: str, bounds: dict[int, tuple[int, int]], retained: dict[int, int]
 ) -> dict[int, PartitionStat]:
     """Present offsets per partition inside ``[start, end)``, collected as one row each.
 
     ``retained`` is Kafka's earliest retained offset per partition.
     """
     from pyspark.sql import functions as F
-    from pyspark.sql.window import Window
 
     if not bounds:
         return {}
@@ -318,39 +322,24 @@ def bronze_partition_stats(
         bound_rows, "kafka_partition int, start_offset long, end_offset long, retained_offset long"
     )
     scoped = (
-        raw.select("kafka_partition", "kafka_offset", "kafka_timestamp")
+        raw.where(F.col("kafka_topic") == topic)
+        .select("kafka_partition", "kafka_offset")
         .dropDuplicates(["kafka_partition", "kafka_offset"])
         .join(bounds_df, "kafka_partition", "inner")
         .where((F.col("kafka_offset") >= F.col("start_offset")) & (F.col("kafka_offset") < F.col("end_offset")))
-    )
-    ranked = scoped.withColumn(
-        "rn", F.row_number().over(Window.partitionBy("kafka_partition").orderBy("kafka_offset"))
-    ).withColumn("expected", F.col("start_offset") + F.col("rn") - 1)
-    first_gap = (
-        ranked.where(F.col("kafka_offset") != F.col("expected"))
-        .groupBy("kafka_partition")
-        .agg(F.min("rn").alias("rn"))
-    )
-    successors = (
-        ranked.join(first_gap, ["kafka_partition", "rn"])
-        .select("kafka_partition", F.col("kafka_timestamp").alias("successor_ts"))
     )
     totals = scoped.groupBy("kafka_partition").agg(
         F.count("*").alias("present_count"),
         F.max("kafka_offset").alias("captured_end"),
         F.sum(F.when(F.col("kafka_offset") < F.col("retained_offset"), 1).otherwise(0)).alias("before_retained"),
     )
-    joined = (
-        bounds_df.join(totals, "kafka_partition", "left")
-        .join(successors, "kafka_partition", "left")
-    )
+    joined = bounds_df.join(totals, "kafka_partition", "left")
     stats = {}
     for row in joined.collect():
         stats[int(row.kafka_partition)] = PartitionStat(
             int(row.kafka_partition),
             int(row.present_count or 0),
             None if row.captured_end is None else int(row.captured_end),
-            row.successor_ts,
             int(row.before_retained or 0),
         )
     return stats
@@ -361,7 +350,7 @@ def write_inventory_coverage(
     *,
     raw,
     snapshot_id: int | None,
-    brokers: str,
+    frontiers: dict[int, PartitionFrontier],
     topic: str,
     expected_partitions: int,
     watermark_seconds: int,
@@ -370,10 +359,7 @@ def write_inventory_coverage(
     run_id: str,
     silver_catalog: str,
     root: str,
-    previous_closed_hour: int | None,
-    previous_end_offsets: dict[int, int],
-    published_run_id: str | None,
-    client_properties: dict[str, str],
+    previous: PublishedFrontier | None,
     acknowledged_loss: frozenset[int],
 ) -> dict:
     """Write the coverage rows and the one-row cutoff, to Iceberg and the export root.
@@ -389,37 +375,30 @@ def write_inventory_coverage(
         from consumer_exports import publish
 
     target = target_hour_exclusive(run_started, watermark_seconds, lateness_seconds)
-    frontiers = read_frontiers(spark, brokers, topic, target, expected_partitions, client_properties)
+    previous_end_offsets = previous.end_offsets if previous else {}
     bounds = {}
     for partition, frontier in frontiers.items():
-        bound = _bounds(frontier, previous_end_offsets.get(partition), partition in acknowledged_loss)
+        bound = _bounds(frontier, previous_end_offsets.get(partition))
         if bound is not None:
             bounds[partition] = bound
     retained = {partition: frontiers[partition].earliest_retained for partition in bounds}
-    stats = bronze_partition_stats(raw, bounds, retained)
-    for partition, (start, end) in sorted(bounds.items()):
-        stat = stats.get(partition, PartitionStat(partition, 0, None, None))
-        lost = lost_offset_count(frontiers[partition], start, end, stat)
-        if lost:
-            print(
-                f"WARNING {topic} partition {partition}: {lost} offsets from {start} expired from Kafka "
-                f"(earliest retained {frontiers[partition].earliest_retained}) and are not in Bronze. "
-                "The cutoff holds until the loss is acknowledged for this partition.",
-                flush=True,
-            )
+    stats = bronze_partition_stats(raw, topic, bounds, retained)
     rows, summary = assess_coverage(
         expected_partitions=expected_partitions,
         frontiers=frontiers,
         stats=stats,
         previous_end_offsets=previous_end_offsets,
-        previous_closed_hour=previous_closed_hour,
+        previous_closed_hour=previous.closed_hour_exclusive if previous else None,
         target=target,
-        lateness_seconds=lateness_seconds,
         run_id=run_id,
         bronze_snapshot_id=snapshot_id,
         topic=topic,
         acknowledged_loss=acknowledged_loss,
+        historical_loss_accepted=bool(previous and previous.acknowledged_retention_losses),
     )
+    for row in rows:
+        if row["coverage_status"] == INCOMPLETE or row["expired_missing_offset_count"]:
+            print(json.dumps({"stage": "inventory_partition_coverage", **row}), flush=True)
     coverage_schema = T.StructType([
         T.StructField("inventory_run_id", T.StringType()),
         T.StructField("bronze_snapshot_id", T.LongType()),
@@ -446,8 +425,9 @@ def write_inventory_coverage(
     cutoff.writeTo(f"{silver_catalog}.silver.inventory_cutoff").using("iceberg").createOrReplace()
     publish(coverage, root, "inventory_partition_coverage", run_id)
     publish(cutoff, root, "inventory_cutoff", run_id)
-    _write_text(spark, _frontier_uri(root, frontier_candidate(run_id)), json.dumps(frontier_document(summary, rows)))
-    _prune_candidates(spark, root, published_run_id)
+    document = frontier_document(summary, rows, previous.acknowledged_retention_losses if previous else None)
+    _write_text(spark, _frontier_uri(root, frontier_candidate(run_id)), json.dumps(document))
+    _prune_candidates(spark, root, previous.run_id if previous else None)
     return summary
 
 
@@ -471,14 +451,14 @@ def _filesystem(spark, uri: str):
 
 def _write_text(spark, uri: str, text: str) -> None:
     path, fs = _filesystem(spark, uri)
-    out = fs.create(path, True)
+    out = fs.create(path, False)
     try:
         out.write(bytearray(text.encode("utf-8")))
     finally:
         out.close()
 
 
-def read_published_frontier(spark, root: str) -> tuple[str, int | None, dict[int, int]] | None:
+def read_published_frontier(spark, root: str) -> PublishedFrontier | None:
     """The frontier of the run the finance DAG last published, or None before the first publish."""
     path, fs = _filesystem(spark, _frontier_uri(root, PUBLISHED_FRONTIER))
     if not fs.exists(path):
@@ -492,7 +472,7 @@ def read_published_frontier(spark, root: str) -> tuple[str, int | None, dict[int
             line = reader.readLine()
     finally:
         reader.close()
-    return parse_frontier("\n".join(lines))
+    return _parse_published_frontier("\n".join(lines))
 
 
 def _prune_candidates(spark, root: str, published_run_id: str | None) -> None:

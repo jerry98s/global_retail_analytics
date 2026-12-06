@@ -94,7 +94,7 @@ models:
               - line_item_number
 
   - name: fact_inventory_snapshot
-    description: "Hourly observed-position fact: one row per product/store hour with a movement, carrying the hour's net movement (qty_delta_hour) and the balance after it. Hours without a row hold the previous balance; summary.inventory_position_daily is the dense daily view. Lambda path (ADR-012): reads int_inventory_hourly (Spark canonical events before the published cutoff) and adds the running balance and surrogate-key joins."
+    description: "Hourly observed-position fact keyed by date/hour and natural product/store. Carries net canonical movement, event count and the closing balance. Retains corrected observation hours with zero delta and zero events. Hours without an observation carry the previous balance."
     columns:
       - name: snapshot_date_key
         description: "Snapshot date key (YYYYMMDD)."
@@ -112,13 +112,15 @@ models:
               arguments:
                 values: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
       - name: product_key
-        description: "dim_product version valid on the snapshot date (as-of SCD2, ADR-016)."
+        description: "dim_product version valid on the snapshot date (ADR-016). -1 means no as-of version has been published. The natural product id and balance remain available."
         tests:
           - not_null
           - relationships:
               arguments:
                 to: source('gold_marketing', 'dim_product')
                 field: product_key
+              config:
+                where: "product_key <> -1"
       - name: product_id
         description: "Natural product id. The running balance is per product_id, so it carries across product versions; the incremental key uses it."
         tests: [not_null]
@@ -136,6 +138,9 @@ models:
       - name: quantity_on_hand
         description: "Balance after the hour: opening_qty plus the cumulative qty_delta_hour per (product_id, store). Semi-additive: do not sum across hours."
         tests: [not_null]
+      - name: movement_event_count
+        description: "Distinct accepted canonical events assigned to the hour. Zero for a retained observation after replay removes all of its events."
+        tests: [not_null, non_negative]
       - name: quantity_available
         description: "max(quantity_on_hand, 0) — floored so temporary over-ship reads as 0, not negative."
         tests:

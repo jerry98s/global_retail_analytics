@@ -216,9 +216,13 @@ Retention: 90 days Standard, 1yr IA, 3yr+ Glacier via Intelligent-Tiering.
 **Silver:** Cleaned, deduplicated, schema-enforced. Iceberg on S3 (MoR for
 
 inventory upserts). Flink writes `silver.inventory_hourly`; Spark rebuilds
-`silver.inventory_events` from the Bronze ledger. `fact_inventory_snapshot`
-uses Spark's events for hours Spark has covered and Flink's hours after that
-(ADR-012).
+`silver.inventory_events` from a pinned Bronze snapshot. Both validate the
+same inventory contract. `fact_inventory_snapshot` uses canonical events
+strictly before the covered hour. `serving.inventory_current_position` adds
+committed Flink observations at or after the live cutoff. Finance publishes
+the fact and cutoff together. The next Spark run reconciles its starting
+frontier against that live control row. See [ADR-012](docs/decisions/ADR-012-inventory-lambda.md)
+and the [inventory contracts](docs/data-model/inventory.md).
 The Spark GraphFrames job (ADR-010) writes `silver.identity_resolution`,
 `silver.identity_edges`, `silver.loyalty_link_claims` and
 `silver.device_session_associations` hourly from canonical clickstream and the

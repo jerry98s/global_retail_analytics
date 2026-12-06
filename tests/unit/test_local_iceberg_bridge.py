@@ -36,6 +36,9 @@ class TestLocalIcebergBridge:
         ps1 = (_REPO / "scripts/local/run_local_stack.ps1").read_text(encoding="utf-8")
         files = ps1.split('$PyFiles = @(', 1)[1].split(") -join ','", 1)[0]
         assert "'/opt/streaming/flink_jobs/raw_bronze.py'" in files
+        assert "'/opt/inventory-contract/event_contract.py'" in files
+        compose = (_REPO / "infra/docker/compose/docker-compose.yml").read_text(encoding="utf-8")
+        assert "spark/identity_resolution/event_contract.py:/opt/inventory-contract/event_contract.py:ro" in compose
 
     def test_silver_job_accepts_window_env(self) -> None:
         src = (_REPO / "streaming/flink_jobs/inventory_silver_job.py").read_text(
@@ -45,8 +48,10 @@ class TestLocalIcebergBridge:
         assert "_silver_window_interval" in src
         assert "{window_interval}" in src
         assert "INTERVAL '1' HOUR" in src
-        assert "event_ts AS {event_ts_sql()}" in src
-        assert "WATERMARK FOR event_ts" in src
+        assert "raw_payload BYTES" in src
+        assert "'format' = 'raw'" in src
+        assert 'parse_event(row[0], "inventory")' in src
+        assert '.watermark("event_ts", f"event_ts - {watermark_interval}")' in src
         # Append-only plan (verify_flink_inventory_dedup.py): dedup per window.
         assert "PARTITION BY window_start, window_end, event_id" in src
 
@@ -167,6 +172,63 @@ def _publish(iceberg: Path, name: str, run: str, values: list[int]) -> None:
     )
 
 
+def _hourly_snapshot(iceberg: Path, *, with_row_delete: bool = False) -> None:
+    import json
+
+    import pyarrow as pa
+    from fastavro import writer
+
+    table = iceberg / "silver/inventory_hourly"
+    data = table / "data"
+    meta = table / "metadata"
+    data.mkdir(parents=True, exist_ok=True)
+    meta.mkdir(exist_ok=True)
+    pq.write_table(pa.table({"v": [7]}), data / "part.parquet")
+    pq.write_table(pa.table({"v": [99]}), data / "orphan.parquet")
+    root = "file:///tmp/iceberg/silver/inventory_hourly"
+    list_schema = {
+        "type": "record", "name": "manifest_file",
+        "fields": [{"name": "manifest_path", "type": "string"}],
+    }
+    with (meta / "list.avro").open("wb") as stream:
+        writer(stream, list_schema, [{"manifest_path": f"{root}/metadata/manifest.avro"}], codec="deflate")
+    entry_schema = {
+        "type": "record", "name": "manifest_entry",
+        "fields": [
+            {"name": "status", "type": "int"},
+            {"name": "data_file", "type": {
+                "type": "record", "name": "data_file",
+                "fields": [
+                    {"name": "content", "type": "int"},
+                    {"name": "file_path", "type": "string"},
+                    {"name": "file_format", "type": "string"},
+                ],
+            }},
+        ],
+    }
+    entries = [(1, 0, "part.parquet"), (2, 0, "deleted.parquet")]
+    if with_row_delete:
+        entries.append((1, 1, "delete-positions.parquet"))
+    records = [
+        {"status": status, "data_file": {
+            "content": content, "file_path": f"{root}/data/{file}", "file_format": "PARQUET",
+        }}
+        for status, content, file in entries
+    ]
+    with (meta / "manifest.avro").open("wb") as stream:
+        writer(stream, entry_schema, records, codec="deflate")
+    current = {
+        "format-version": 2,
+        "current-snapshot-id": 2,
+        "snapshots": [{"snapshot-id": 2, "manifest-list": f"{root}/metadata/list.avro"}],
+    }
+    (meta / "v1.metadata.json").write_text(json.dumps({"current-snapshot-id": -1}), encoding="utf-8")
+    (meta / "v2.metadata.json").write_text(json.dumps(current), encoding="utf-8")
+    (meta / "v9.metadata.json").write_text("{}", encoding="utf-8")
+    # HadoopCatalog commits the contiguous v2 file before advancing the hint.
+    (meta / "version-hint.text").write_text("1", encoding="utf-8")
+
+
 class TestManifestExports:
     def test_loads_only_the_run_the_manifest_lists(self, tmp_path: Path) -> None:
         bridge = _bridge()
@@ -188,59 +250,33 @@ class TestManifestExports:
         assert counts["silver.inventory_hourly"] == 0
 
     def test_hourly_load_reads_the_committed_snapshot_only(self, tmp_path: Path) -> None:
-        import json
-
-        import pyarrow as pa
+        import duckdb
 
         bridge = _bridge()
         iceberg = tmp_path / "iceberg"
-        data = iceberg / "silver" / "inventory_hourly" / "data"
-        meta = iceberg / "silver" / "inventory_hourly" / "metadata"
-        data.mkdir(parents=True)
-        meta.mkdir()
-        pq.write_table(pa.table({"v": [7]}), data / "part.parquet")
-        pq.write_table(pa.table({"v": [99]}), data / "superseded.parquet")
-        # Paths are the container warehouse. The loader maps them onto iceberg.
-        live = b"file:///tmp/iceberg/silver/inventory_hourly/data/part.parquet"
-        stale = b"file:///tmp/iceberg/silver/inventory_hourly/data/superseded.parquet"
-        (meta / "snap-new.avro").write_bytes(live)
-        (meta / "snap-old.avro").write_bytes(stale)
-        (meta / "list-new.avro").write_bytes(
-            b"file:///tmp/iceberg/silver/inventory_hourly/metadata/snap-new.avro"
-        )
-        (meta / "list-old.avro").write_bytes(
-            b"file:///tmp/iceberg/silver/inventory_hourly/metadata/snap-old.avro"
-        )
-        current = {
-            "current-snapshot-id": 2,
-            "snapshots": [
-                {
-                    "snapshot-id": 1,
-                    "manifest-list": "file:///tmp/iceberg/silver/inventory_hourly/metadata/list-old.avro",
-                },
-                {
-                    "snapshot-id": 2,
-                    "manifest-list": "file:///tmp/iceberg/silver/inventory_hourly/metadata/list-new.avro",
-                },
-            ],
-        }
-        (meta / "v1.metadata.json").write_text(
-            json.dumps({"current-snapshot-id": 1, "snapshots": current["snapshots"][:1]}),
-            encoding="utf-8",
-        )
-        (meta / "v2.metadata.json").write_text(json.dumps(current), encoding="utf-8")
-        (meta / "version-hint.text").write_text("2", encoding="utf-8")
+        _hourly_snapshot(iceberg)
+        db = tmp_path / "t.duckdb"
+        for _ in range(2):
+            counts = bridge.load_all(iceberg, db, require_streams=False, require_pos=False)
+            assert counts["silver.inventory_hourly"] == 1
+            assert counts["bronze.pos_transactions"] == 0
+            assert counts["bronze.pos_returns"] == 0
+            with duckdb.connect(str(db), read_only=True) as con:
+                assert con.execute("select v from silver.inventory_hourly").fetchall() == [(7,)]
 
-        counts = bridge.load_all(iceberg, tmp_path / "t.duckdb", require_streams=False, require_pos=False)
-        assert counts["silver.inventory_hourly"] == 1
+    def test_active_row_delete_leaves_prior_duckdb_table_untouched(self, tmp_path: Path) -> None:
         import duckdb
 
-        value = duckdb.connect(str(tmp_path / "t.duckdb"), read_only=True).execute(
-            "select v from silver.inventory_hourly"
-        ).fetchall()
-        assert value == [(7,)]
-        assert counts["bronze.pos_transactions"] == 0
-        assert counts["bronze.pos_returns"] == 0
+        bridge = _bridge()
+        iceberg = tmp_path / "iceberg"
+        db = tmp_path / "t.duckdb"
+        _hourly_snapshot(iceberg)
+        bridge.load_all(iceberg, db, require_streams=False, require_pos=False)
+        _hourly_snapshot(iceberg, with_row_delete=True)
+        with pytest.raises(ValueError, match="position or equality delete"):
+            bridge.load_all(iceberg, db, require_streams=False, require_pos=False)
+        with duckdb.connect(str(db), read_only=True) as con:
+            assert con.execute("select v from silver.inventory_hourly").fetchall() == [(7,)]
 
     def test_missing_manifest_fails_in_fidelity_mode(self, tmp_path: Path) -> None:
         bridge = _bridge()

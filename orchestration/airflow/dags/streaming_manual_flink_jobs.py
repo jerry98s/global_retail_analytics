@@ -75,6 +75,11 @@ def _flink_step(name: str, entry: str) -> dict:
     The script skips the submit when YARN already runs the job and restores
     from the newest retained checkpoint.
     """
+    inventory_contract = (
+        "&& aws s3 cp s3://{{ var.value.artifacts_bucket }}/spark/identity_resolution/event_contract.py "
+        "/opt/flink-config-src/flink_jobs/event_contract.py "
+        if entry == "inventory_silver_job.py" else ""
+    )
     cmd = (
         "export KAFKA_BOOTSTRAP_SERVERS='{{ var.value.msk_bootstrap_brokers }}' "
         "BRONZE_SOURCE_SYSTEM={{ var.value.get('bronze_source_system', 'retail-v1') | shellquote }} "
@@ -87,6 +92,7 @@ def _flink_step(name: str, entry: str) -> dict:
         "INVENTORY_PARALLELISM='12' "
         "CLICKSTREAM_PARALLELISM='24' "
         "&& aws s3 sync s3://{{ var.value.artifacts_bucket }}/streaming /opt/flink-config-src "
+        f"{inventory_contract}"
         # A Windows checkout uploads the shell script with CRLF.
         "&& sed -i 's/\\r$//' /opt/flink-config-src/bin/*.sh "
         f"&& bash /opt/flink-config-src/bin/submit_flink_job.sh {name} {entry} "

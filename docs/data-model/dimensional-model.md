@@ -19,11 +19,15 @@ This project uses a three-source Kimball model with shared conformed dimensions.
   [dataset contracts and sample records](./loyalty-finance.md)
 - `fact_inventory_snapshot`: hourly observed-position fact, one row per
   `(snapshot_date_key, snapshot_hour, product_id, store_key)` for hours with a
-  movement. `qty_delta_hour` is the hour's net movement (additive);
+  movement or a retained historical observation. `qty_delta_hour` is the
+  hour's net movement (additive); `movement_event_count` counts canonical
+  events and is zero if a correction removed every movement in the hour.
   `quantity_on_hand` is the balance after it (semi-additive), and equals the
   opening count plus the cumulative movement. Hours without a row hold the
   previous balance; `summary.inventory_position_daily` is the dense daily
-  view. `product_key` is the version valid on that date (ADR-016)
+  table. `product_key` follows ADR-016 and uses the unknown key `-1` until
+  a catalog version can be assigned. The stored natural `product_id` carries
+  the balance across versions. See the [inventory contracts](./inventory.md).
 - `fact_customer_session`: one row per `session_id` (the producer's
   `session_instance_id`; one legacy session per client and producer session
   for pre-1.3 events). `customer_key` is NULL unless exactly one account

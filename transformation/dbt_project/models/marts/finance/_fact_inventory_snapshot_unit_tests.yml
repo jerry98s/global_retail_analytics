@@ -13,18 +13,18 @@ unit_tests:
     given:
       - input: this
         rows:
-          - {snapshot_date_key: 20261104, snapshot_hour: 9, product_key: 11, product_id: P1, store_key: 1, qty_delta_hour: -5, quantity_on_hand: 95, is_estimated: false}
-          - {snapshot_date_key: 20261104, snapshot_hour: 10, product_key: 11, product_id: P1, store_key: 1, qty_delta_hour: -3, quantity_on_hand: 92, is_estimated: true}
-          - {snapshot_date_key: 20261104, snapshot_hour: 11, product_key: 11, product_id: P1, store_key: 1, qty_delta_hour: -2, quantity_on_hand: 90, is_estimated: false}
-          - {snapshot_date_key: 20261104, snapshot_hour: 13, product_key: 11, product_id: P1, store_key: 1, qty_delta_hour: -1, quantity_on_hand: 89, is_estimated: false}
-          - {snapshot_date_key: 20261104, snapshot_hour: 10, product_key: 2, product_id: P2, store_key: 1, qty_delta_hour: -2, quantity_on_hand: 48, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 9, product_key: 11, product_id: P1, store_key: 1, qty_delta_hour: -5, movement_event_count: 1, quantity_on_hand: 95, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 10, product_key: 11, product_id: P1, store_key: 1, qty_delta_hour: -3, movement_event_count: 1, quantity_on_hand: 92, is_estimated: true}
+          - {snapshot_date_key: 20261104, snapshot_hour: 11, product_key: 11, product_id: P1, store_key: 1, qty_delta_hour: -2, movement_event_count: 1, quantity_on_hand: 90, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 13, product_key: 11, product_id: P1, store_key: 1, qty_delta_hour: -1, movement_event_count: 1, quantity_on_hand: 89, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 10, product_key: 2, product_id: P2, store_key: 1, qty_delta_hour: -2, movement_event_count: 1, quantity_on_hand: 48, is_estimated: false}
       - input: ref('int_inventory_hourly')
         rows:
-          - {snapshot_date_key: 20261104, snapshot_hour: 9, product_id: P1, store_id: S1, qty_delta_hour: -5, is_estimated: false}
-          - {snapshot_date_key: 20261104, snapshot_hour: 10, product_id: P1, store_id: S1, qty_delta_hour: 7, is_estimated: false}
-          - {snapshot_date_key: 20261104, snapshot_hour: 11, product_id: P1, store_id: S1, qty_delta_hour: -2, is_estimated: false}
-          - {snapshot_date_key: 20261104, snapshot_hour: 13, product_id: P1, store_id: S1, qty_delta_hour: -1, is_estimated: false}
-          - {snapshot_date_key: 20261104, snapshot_hour: 10, product_id: P2, store_id: S1, qty_delta_hour: -2, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 9, product_id: P1, store_id: S1, qty_delta_hour: -5, movement_event_count: 1, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 10, product_id: P1, store_id: S1, qty_delta_hour: 7, movement_event_count: 2, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 11, product_id: P1, store_id: S1, qty_delta_hour: -2, movement_event_count: 1, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 13, product_id: P1, store_id: S1, qty_delta_hour: -1, movement_event_count: 1, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 10, product_id: P2, store_id: S1, qty_delta_hour: -2, movement_event_count: 1, is_estimated: false}
       - input: ref('dim_product')
         rows:
           - {product_key: 1, product_id: P1, effective_from: "2026-10-01", effective_to: "2026-11-01"}
@@ -39,9 +39,9 @@ unit_tests:
           - {product_id: P2, store_id: S1, opening_qty: 50}
     expect:
       rows:
-        - {snapshot_date_key: 20261104, snapshot_hour: 10, product_key: 11, product_id: P1, store_key: 1, qty_delta_hour: 7, quantity_on_hand: 102, quantity_available: 102, is_estimated: false}
-        - {snapshot_date_key: 20261104, snapshot_hour: 11, product_key: 11, product_id: P1, store_key: 1, qty_delta_hour: -2, quantity_on_hand: 100, quantity_available: 100, is_estimated: false}
-        - {snapshot_date_key: 20261104, snapshot_hour: 13, product_key: 11, product_id: P1, store_key: 1, qty_delta_hour: -1, quantity_on_hand: 99, quantity_available: 99, is_estimated: false}
+        - {snapshot_date_key: 20261104, snapshot_hour: 10, product_key: 11, product_id: P1, store_key: 1, qty_delta_hour: 7, movement_event_count: 2, quantity_on_hand: 102, quantity_available: 102, is_estimated: false}
+        - {snapshot_date_key: 20261104, snapshot_hour: 11, product_key: 11, product_id: P1, store_key: 1, qty_delta_hour: -2, movement_event_count: 1, quantity_on_hand: 100, quantity_available: 100, is_estimated: false}
+        - {snapshot_date_key: 20261104, snapshot_hour: 13, product_key: 11, product_id: P1, store_key: 1, qty_delta_hour: -1, movement_event_count: 1, quantity_on_hand: 99, quantity_available: 99, is_estimated: false}
 
   - name: fact_inventory_snapshot_rewrites_hours_whose_movement_changed
     description: >
@@ -58,16 +58,16 @@ unit_tests:
     given:
       - input: this
         rows:
-          - {snapshot_date_key: 20261104, snapshot_hour: 9, product_key: 11, product_id: P1, store_key: 1, qty_delta_hour: -3, quantity_on_hand: 97, is_estimated: false}
-          - {snapshot_date_key: 20261104, snapshot_hour: 10, product_key: 11, product_id: P1, store_key: 1, qty_delta_hour: -4, quantity_on_hand: 93, is_estimated: false}
-          - {snapshot_date_key: 20261104, snapshot_hour: 11, product_key: 11, product_id: P1, store_key: 1, qty_delta_hour: -1, quantity_on_hand: 92, is_estimated: false}
-          - {snapshot_date_key: 20261104, snapshot_hour: 10, product_key: 2, product_id: P2, store_key: 1, qty_delta_hour: null, quantity_on_hand: 48, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 9, product_key: 11, product_id: P1, store_key: 1, qty_delta_hour: -3, movement_event_count: 1, quantity_on_hand: 97, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 10, product_key: 11, product_id: P1, store_key: 1, qty_delta_hour: -4, movement_event_count: 1, quantity_on_hand: 93, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 11, product_key: 11, product_id: P1, store_key: 1, qty_delta_hour: -1, movement_event_count: 1, quantity_on_hand: 92, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 10, product_key: 2, product_id: P2, store_key: 1, qty_delta_hour: null, movement_event_count: 1, quantity_on_hand: 48, is_estimated: false}
       - input: ref('int_inventory_hourly')
         rows:
-          - {snapshot_date_key: 20261104, snapshot_hour: 9, product_id: P1, store_id: S1, qty_delta_hour: -5, is_estimated: false}
-          - {snapshot_date_key: 20261104, snapshot_hour: 10, product_id: P1, store_id: S1, qty_delta_hour: -2, is_estimated: false}
-          - {snapshot_date_key: 20261104, snapshot_hour: 11, product_id: P1, store_id: S1, qty_delta_hour: -1, is_estimated: false}
-          - {snapshot_date_key: 20261104, snapshot_hour: 10, product_id: P2, store_id: S1, qty_delta_hour: -2, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 9, product_id: P1, store_id: S1, qty_delta_hour: -5, movement_event_count: 1, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 10, product_id: P1, store_id: S1, qty_delta_hour: -2, movement_event_count: 1, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 11, product_id: P1, store_id: S1, qty_delta_hour: -1, movement_event_count: 1, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 10, product_id: P2, store_id: S1, qty_delta_hour: -2, movement_event_count: 1, is_estimated: false}
       - input: ref('dim_product')
         rows:
           - {product_key: 11, product_id: P1, effective_from: "2026-11-01", effective_to: null}
@@ -81,9 +81,9 @@ unit_tests:
           - {product_id: P2, store_id: S1, opening_qty: 50}
     expect:
       rows:
-        - {snapshot_date_key: 20261104, snapshot_hour: 9, product_id: P1, qty_delta_hour: -5, quantity_on_hand: 95}
-        - {snapshot_date_key: 20261104, snapshot_hour: 10, product_id: P1, qty_delta_hour: -2, quantity_on_hand: 93}
-        - {snapshot_date_key: 20261104, snapshot_hour: 10, product_id: P2, qty_delta_hour: -2, quantity_on_hand: 48}
+        - {snapshot_date_key: 20261104, snapshot_hour: 9, product_id: P1, qty_delta_hour: -5, movement_event_count: 1, quantity_on_hand: 95}
+        - {snapshot_date_key: 20261104, snapshot_hour: 10, product_id: P1, qty_delta_hour: -2, movement_event_count: 1, quantity_on_hand: 93}
+        - {snapshot_date_key: 20261104, snapshot_hour: 10, product_id: P2, qty_delta_hour: -2, movement_event_count: 1, quantity_on_hand: 48}
 
   - name: fact_inventory_snapshot_takes_product_version_valid_on_snapshot_date
     description: >
@@ -100,12 +100,12 @@ unit_tests:
     given:
       - input: this
         rows:
-          - {snapshot_date_key: 20261103, snapshot_hour: 9, product_key: 1, product_id: P1, store_key: 1, qty_delta_hour: -5, quantity_on_hand: 95, is_estimated: false}
-          - {snapshot_date_key: 20261104, snapshot_hour: 9, product_key: 1, product_id: P1, store_key: 1, qty_delta_hour: -2, quantity_on_hand: 93, is_estimated: false}
+          - {snapshot_date_key: 20261103, snapshot_hour: 9, product_key: 1, product_id: P1, store_key: 1, qty_delta_hour: -5, movement_event_count: 1, quantity_on_hand: 95, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 9, product_key: 1, product_id: P1, store_key: 1, qty_delta_hour: -2, movement_event_count: 1, quantity_on_hand: 93, is_estimated: false}
       - input: ref('int_inventory_hourly')
         rows:
-          - {snapshot_date_key: 20261103, snapshot_hour: 9, product_id: P1, store_id: S1, qty_delta_hour: -5, is_estimated: false}
-          - {snapshot_date_key: 20261104, snapshot_hour: 9, product_id: P1, store_id: S1, qty_delta_hour: -2, is_estimated: false}
+          - {snapshot_date_key: 20261103, snapshot_hour: 9, product_id: P1, store_id: S1, qty_delta_hour: -5, movement_event_count: 1, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 9, product_id: P1, store_id: S1, qty_delta_hour: -2, movement_event_count: 1, is_estimated: false}
       - input: ref('dim_product')
         rows:
           - {product_key: 1, product_id: P1, effective_from: "2026-10-01", effective_to: "2026-11-04"}
@@ -119,3 +119,32 @@ unit_tests:
     expect:
       rows:
         - {snapshot_date_key: 20261104, snapshot_hour: 9, product_key: 11, product_id: P1, store_key: 1, quantity_on_hand: 93, quantity_available: 93, is_estimated: false}
+
+  - name: fact_inventory_snapshot_opening_correction_restates_every_balance
+    description: An opening count revised from 100 to 104 shifts every balance, including a retained zero-event hour.
+    model: fact_inventory_snapshot
+    overrides:
+      macros:
+        is_incremental: true
+        column_exists: true
+    given:
+      - input: this
+        rows:
+          - {snapshot_date_key: 20261103, snapshot_hour: 9, product_key: 1, product_id: P1, store_key: 1, qty_delta_hour: -5, movement_event_count: 1, quantity_on_hand: 95, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 9, product_key: 1, product_id: P1, store_key: 1, qty_delta_hour: 0, movement_event_count: 0, quantity_on_hand: 95, is_estimated: false}
+      - input: ref('int_inventory_hourly')
+        rows:
+          - {snapshot_date_key: 20261103, snapshot_hour: 9, product_id: P1, store_id: S1, qty_delta_hour: -5, movement_event_count: 1, is_estimated: false}
+      - input: ref('dim_product')
+        rows:
+          - {product_key: 1, product_id: P1, effective_from: "2026-10-01", effective_to: null}
+      - input: source('gold_finance', 'dim_store')
+        rows:
+          - {store_key: 1, store_id: S1}
+      - input: ref('inventory_opening_balance')
+        rows:
+          - {product_id: P1, store_id: S1, opening_qty: 104}
+    expect:
+      rows:
+        - {snapshot_date_key: 20261103, snapshot_hour: 9, product_id: P1, qty_delta_hour: -5, movement_event_count: 1, quantity_on_hand: 99}
+        - {snapshot_date_key: 20261104, snapshot_hour: 9, product_id: P1, qty_delta_hour: 0, movement_event_count: 0, quantity_on_hand: 99}

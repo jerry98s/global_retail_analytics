@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 FRONTIER_DIR = "inventory_frontier"
 PUBLISHED_FRONTIER = "published.json"
-PUBLICATION_SQL = "SELECT inventory_run_id FROM control.inventory_publication"
+PUBLICATION_SQL = "SELECT inventory_run_id, closed_hour_exclusive FROM control.inventory_publication"
 
 Reader = Callable[[str], "bytes | None"]
 Writer = Callable[[str, bytes], None]
@@ -35,17 +35,32 @@ def published_inventory_run(rows: list[tuple[Any, ...]]) -> str | None:
     return None if run_id is None else str(run_id)
 
 
-def promote_frontier(run_id: str | None, read: Reader, write: Writer) -> str:
-    """Copy the published run's frontier to ``published.json``. Rewriting the same run is a no-op."""
+def reconcile_frontier(rows: list[tuple[Any, ...]], read: Reader, write: Writer) -> str:
+    """Reconcile only to live Gold, including a commit whose pointer promotion was interrupted."""
+    run_id = published_inventory_run(rows)
+    pointer = f"{FRONTIER_DIR}/{PUBLISHED_FRONTIER}"
+    published = read(pointer)
     if run_id is None:
+        if published is not None:
+            raise ValueError("Inventory frontier exists without matching live control; restore live inventory state")
         return "no published inventory run"
     candidate = f"{FRONTIER_DIR}/run={run_id}.json"
     body = read(candidate)
+    if body is None and published is not None and json.loads(published).get("inventory_run_id") == run_id:
+        body = published
     if body is None:
         raise FileNotFoundError(f"Published inventory run {run_id} has no frontier file {candidate}")
-    if json.loads(body).get("inventory_run_id") != run_id:
+    document = json.loads(body)
+    if document.get("inventory_run_id") != run_id:
         raise ValueError(f"{candidate} does not describe run {run_id}")
-    write(f"{FRONTIER_DIR}/{PUBLISHED_FRONTIER}", body)
+    if len(rows[0]) == 2 and (
+        "closed_hour_exclusive" not in document or document["closed_hour_exclusive"] != rows[0][1]
+    ):
+        raise ValueError(f"{candidate} does not match the live inventory cutoff")
+    if run_id and not isinstance(document.get("end_offsets"), dict):
+        raise ValueError(f"{candidate} does not contain partition end offsets")
+    if published != body:
+        write(pointer, body)
     return f"published inventory frontier is run {run_id}"
 
 
@@ -87,18 +102,31 @@ def s3_store(root_uri: str, client: Any) -> tuple[Reader, Writer]:
     return read, write
 
 
+def reconcile_from_live(conn: Any, dialect: str, read: Reader, write: Writer) -> str:
+    if __package__:
+        from .wap_publish import _query, _table_exists
+    else:
+        from wap_publish import _query, _table_exists
+
+    rows = (
+        _query(conn, PUBLICATION_SQL, (), dialect)
+        if conn is not None and _table_exists(conn, "control", "inventory_publication", dialect)
+        else []
+    )
+    return reconcile_frontier(rows, read, write)
+
+
 def promote_published_frontier_task(**_: Any) -> str:
-    """Airflow callable after ``wap_publish_gold``: live run id from Redshift, files in S3."""
+    """Repair before Spark and promote after WAP using the live Redshift control row."""
     import boto3
     from airflow.models import Variable
 
-    from wap_publish import _connect_redshift, _query
+    from wap_publish import _connect_redshift
 
-    conn = _connect_redshift()
-    try:
-        rows = _query(conn, PUBLICATION_SQL, (), "redshift")
-    finally:
-        conn.close()
     root = Variable.get("silver_iceberg_warehouse").rstrip("/") + "/consumer_current"
     read, write = s3_store(root, boto3.client("s3"))
-    return promote_frontier(published_inventory_run(rows), read, write)
+    conn = _connect_redshift()
+    try:
+        return reconcile_from_live(conn, "redshift", read, write)
+    finally:
+        conn.close()

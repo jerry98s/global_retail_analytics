@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from uuid import UUID
 
 import duckdb
 import pytest
@@ -60,6 +61,7 @@ _TESTS = (
     "inventory_publication_matches_canonical_run",
     "inventory_coverage_incomplete",
     "fact_inventory_snapshot_balance_reconciles",
+    "fact_inventory_snapshot_movements_reconcile",
 )
 _DAY = "2026-11-04"
 _DATE_KEY = 20261104
@@ -67,6 +69,7 @@ _DATE_KEY = 20261104
 _SILVER_DDL = (
     """create schema if not exists silver""",
     """create schema if not exists control""",
+    """create schema if not exists summary""",
     """create or replace table silver.inventory_events (
         event_id varchar, event_time timestamp, store_id varchar, product_id varchar,
         qty_delta integer, event_type varchar, scanner_id varchar, is_late boolean,
@@ -134,7 +137,7 @@ def _write_silver(
                 "insert into silver.inventory_events (event_id, event_time, store_id, product_id, qty_delta, "
                 "event_type, is_late, kafka_partition, kafka_offset, kafka_timestamp, export_run_id) "
                 "values (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
-                [event_id, f"{_DAY} {at}:00", store_id, product_id, qty,
+                [str(UUID(int=offset + 1)), f"{_DAY} {at}:00", store_id, product_id, qty,
                  "receipt" if qty > 0 else "sale_deduction", event_id == "E5", offset,
                  f"{_DAY} {at}:00", run_id],
             )
@@ -142,8 +145,8 @@ def _write_silver(
             con.execute(
                 "insert into silver.inventory_events (event_id, event_time, store_id, product_id, qty_delta, "
                 "event_type, kafka_partition, kafka_offset, export_run_id) "
-                "values ('E9', ?, ?, ?, 1, 'receipt', 0, 99, ?)",
-                [f"{_DAY} 09:20:00", pair_a[1], pair_a[0], extra_run_id],
+                "values (?, ?, ?, ?, 1, 'receipt', 0, 99, ?)",
+                [str(UUID(int=99)), f"{_DAY} 09:20:00", pair_a[1], pair_a[0], extra_run_id],
             )
         for hour, (product_id, store_id), qty in flink_hours:
             con.execute(
@@ -180,16 +183,15 @@ def _snapshot(db: Path) -> tuple[dict, dict, tuple]:
     """Live fact rows, current positions, and the published cutoff."""
     with duckdb.connect(str(db), read_only=True) as con:
         duplicates = con.execute(
-            "select count(*) - count(distinct (snapshot_date_key, snapshot_hour, product_key, store_key)) "
+            "select count(*) - count(distinct (snapshot_date_key, snapshot_hour, product_id, store_key)) "
             "from finance.fact_inventory_snapshot"
         ).fetchone()[0]
         assert duplicates == 0
         fact = {
             (product_id, store_id, hour): (int(qty), bool(estimated))
             for product_id, store_id, hour, qty, estimated in con.execute(
-                "select p.product_id, s.store_id, f.snapshot_hour, f.quantity_on_hand, f.is_estimated "
+                "select f.product_id, s.store_id, f.snapshot_hour, f.quantity_on_hand, f.is_estimated "
                 "from finance.fact_inventory_snapshot f "
-                "join marketing.dim_product p on f.product_key = p.product_key "
                 "join finance.dim_store s on f.store_key = s.store_key"
             ).fetchall()
         }
@@ -220,17 +222,22 @@ def _live_rows(db: Path) -> tuple[list, list]:
     return fact, control
 
 
-def test_canonical_cutoff_and_late_event_through_gold(tmp_path: Path) -> None:
-    assert "identity_graph" not in _INVENTORY_MODELS
+def _prepare_database(tmp_path: Path) -> Path:
     db = tmp_path / "local_retail.duckdb"
     (tmp_path / "profiles.yml").write_text(
         "global_retail_analytics:\n  target: local\n  outputs:\n    local:\n"
-        f"      type: duckdb\n      path: '{db.as_posix()}'\n      threads: 4\n",
+        f"      type: duckdb\n      path: '{db.as_posix()}'\n      threads: 1\n",
         encoding="utf-8",
     )
     if not (_DBT_DIR / "dbt_packages").is_dir():
         _dbt(tmp_path, "deps")
     _dbt(tmp_path, "seed")
+    return db
+
+
+def test_canonical_cutoff_and_late_event_through_gold(tmp_path: Path) -> None:
+    assert "identity_graph" not in _INVENTORY_MODELS
+    db = _prepare_database(tmp_path)
     with duckdb.connect(str(db), read_only=True) as con:
         (a_product, a_store, a_open), (b_product, b_store, b_open) = con.execute(
             "select o.product_id, o.store_id, o.opening_qty from reference.inventory_opening_balance o "
@@ -342,3 +349,212 @@ def test_canonical_cutoff_and_late_event_through_gold(tmp_path: Path) -> None:
     mixed = _dbt(tmp_path, "test", "--select", "inventory_canonical_run_is_one", ok=False)
     assert mixed.returncode != 0
     assert _live_rows(db) == published
+
+
+_REFERENCE_PRODUCT = "PROD-0001"
+_REFERENCE_STORE = "STORE-001"
+_UNMAPPED_A = "PROD-TEST-UNMAPPED-A"
+_UNMAPPED_B = "PROD-TEST-UNMAPPED-B"
+_DAILY_SUMMARIES = ("inventory_daily_product_store", "inventory_position_daily")
+_REFERENCE_PUBLISH = _PUBLISH + [("summary", summary) for summary in _DAILY_SUMMARIES]
+
+
+def _write_reference_silver(db: Path, run: int) -> None:
+    """Accepted Spark events and committed Flink hours at the warehouse boundary."""
+    events = [
+        (100, "2026-11-20 09:10:00", _REFERENCE_PRODUCT, -5),
+        (101, "2026-11-20 09:25:00", _REFERENCE_PRODUCT, 10),
+        (103, "2026-11-20 10:05:00", _REFERENCE_PRODUCT, -3),
+    ]
+    if run >= 2:
+        events.extend(
+            (
+                (104, "2026-11-21 11:05:00", _REFERENCE_PRODUCT, -2),
+                (105, "2026-11-20 09:45:00", _REFERENCE_PRODUCT, 4),
+                # Two products without catalog keys share one store/hour.
+                (200, "2026-11-21 11:15:00", _UNMAPPED_A, 4),
+            )
+        )
+    if 2 <= run < 4:
+        events.append((201, "2026-11-21 11:20:00", _UNMAPPED_B, -3))
+    if run >= 3:
+        events.append((107, "2026-11-22 08:10:00", _REFERENCE_PRODUCT, 3))
+    run_id = f"R{run}"
+    cutoff = (20261120 + run) * 100
+    with duckdb.connect(str(db)) as con:
+        for ddl in _SILVER_DDL:
+            con.execute(ddl)
+        con.executemany(
+            "insert into silver.inventory_events (event_id, event_time, product_id, store_id, qty_delta, "
+            "event_type, scanner_id, is_late, schema_version, kafka_partition, kafka_offset, "
+            "kafka_timestamp, export_run_id) values (?, ?, ?, ?, ?, ?, 'SCAN-001', ?, '1.0', 0, ?, ?, ?)",
+            [
+                (
+                    str(UUID(int=offset)), event_time, product, _REFERENCE_STORE, qty,
+                    "receipt" if qty > 0 else "sale_deduction", offset == 105, offset,
+                    "2026-11-21 12:10:00" if offset == 105 else event_time, run_id,
+                )
+                for offset, event_time, product, qty in events
+            ],
+        )
+        con.execute(
+            "insert into silver.inventory_cutoff values (?, ?, ?, ?, 'COMPLETE', 0, ?)",
+            [run_id, run, cutoff, cutoff, run_id],
+        )
+        con.executemany(
+            "insert into silver.inventory_partition_coverage values "
+            "(?, ?, 'inventory.events.v1', ?, 0, 100, 100, 0, 'COMPLETE', ?)",
+            [(run_id, run, partition, run_id) for partition in range(_PARTITIONS)],
+        )
+        con.executemany(
+            "insert into silver.inventory_hourly values (?, ?, ?, ?, ?, ?, true)",
+            [
+                (20261120, 9, _REFERENCE_PRODUCT, _REFERENCE_STORE, 5, 10),
+                (20261120, 10, _REFERENCE_PRODUCT, _REFERENCE_STORE, -3, 0),
+                (20261121, 11, _REFERENCE_PRODUCT, _REFERENCE_STORE, -2, 0),
+                (20261121, 11, _UNMAPPED_A, _REFERENCE_STORE, 4, 4),
+                (20261121, 11, _UNMAPPED_B, _REFERENCE_STORE, -3, 0),
+            ],
+        )
+        if run >= 3:
+            con.execute(
+                "insert into silver.inventory_hourly values (20261122, 8, ?, ?, 3, 3, true)",
+                [_REFERENCE_PRODUCT, _REFERENCE_STORE],
+            )
+
+
+def _reference_position(db: Path, product: str = _REFERENCE_PRODUCT) -> tuple:
+    with duckdb.connect(str(db), read_only=True) as con:
+        return con.execute(
+            "select published_on_hand_qty, provisional_qty_delta, current_on_hand_qty, current_available_qty, "
+            "canonical_inventory_run_id, canonical_cutoff_hour_exclusive, last_provisional_observed_hour_key "
+            "from serving.inventory_current_position where product_id = ? and store_id = ?",
+            [product, _REFERENCE_STORE],
+        ).fetchone()
+
+
+def _build_reference_candidate(tmp: Path, db: Path) -> None:
+    with duckdb.connect(str(db)) as con:
+        clone_live_to_pending(con, _REFERENCE_PUBLISH, dialect="duckdb")
+    _dbt(
+        tmp, "run", "--vars", _PENDING, "--select", "stg_inventory_events",
+        "int_inventory_reconciliation_hourly", *_INVENTORY_MODELS, *_DAILY_SUMMARIES,
+    )
+
+
+def _publish_reference_candidate(tmp: Path, db: Path) -> None:
+    _dbt(
+        tmp, "test", "--vars", _PENDING, "--indirect-selection", "cautious",
+        "--select", *_TESTS, "fact_inventory_snapshot", *_DAILY_SUMMARIES,
+        "--exclude", "test_type:unit",
+    )
+    with duckdb.connect(str(db)) as con:
+        publish_gold(con, _REFERENCE_PUBLISH, dialect="duckdb")
+
+
+def test_reference_115_unit_inventory_handoff_and_rekey(tmp_path: Path) -> None:
+    db = _prepare_database(tmp_path)
+    _write_reference_silver(db, run=1)
+    _dbt(tmp_path, "run", "--vars", _PENDING, "--select", "+dim_product")
+    bootstrap(db)
+
+    _build_reference_candidate(tmp_path, db)
+    _publish_reference_candidate(tmp_path, db)
+    _dbt(tmp_path, "run", "--select", "inventory_current_position")
+    assert _reference_position(db) == (117, -2, 115, 115, "R1", 2026112100, 2026112111)
+    assert _reference_position(db, _UNMAPPED_A) == (0, 4, 4, 4, "R1", 2026112100, 2026112111)
+
+    # Simulate tables published before the additive schema changes. The next
+    # WAP clone must backfill the new fields and migrate the sparse grain.
+    with duckdb.connect(str(db)) as con:
+        con.execute("alter table finance.fact_inventory_snapshot drop column movement_event_count")
+        con.execute("alter table summary.inventory_daily_product_store drop column product_id")
+        con.execute("alter table summary.inventory_position_daily drop column movement_event_count")
+        con.execute("alter table summary.inventory_position_daily drop column qty_delta_day")
+
+    _write_reference_silver(db, run=2)
+    _build_reference_candidate(tmp_path, db)
+    assert _reference_position(db) == (117, -2, 115, 115, "R1", 2026112100, 2026112111)
+    live_before_r2 = _live_rows(db)
+    with duckdb.connect(str(db)) as con:
+        assert con.execute(
+            "select snapshot_date_key, snapshot_hour, qty_delta_hour, qty_received_hour, movement_event_count "
+            "from intermediate.int_inventory_hourly where product_id = ? and store_id = ? order by 1, 2",
+            [_REFERENCE_PRODUCT, _REFERENCE_STORE],
+        ).fetchall() == [(20261120, 9, 9, 14, 3), (20261120, 10, -3, 0, 1), (20261121, 11, -2, 0, 1)]
+        assert con.execute(
+            "select count(*) from staging.stg_inventory_events where product_id = ?", [_REFERENCE_PRODUCT]
+        ).fetchone() == (5,)
+        assert con.execute(
+            "select snapshot_date_key, snapshot_hour, canonical_qty, late_dropped_qty, silver_qty, unexplained_qty "
+            "from intermediate.int_inventory_reconciliation_hourly "
+            "where product_id = ? and is_batch_covered order by 1, 2",
+            [_REFERENCE_PRODUCT],
+        ).fetchall() == [(20261120, 9, 9, 4, 5, 0), (20261120, 10, -3, 0, -3, 0), (20261121, 11, -2, 0, -2, 0)]
+        con.execute(
+            "create table finance_pending.audit_fixture_backup as "
+            "select * from finance_pending.fact_inventory_snapshot where product_id = ?",
+            [_UNMAPPED_A],
+        )
+        con.execute("delete from finance_pending.fact_inventory_snapshot where product_id = ?", [_UNMAPPED_A])
+    failed = _dbt(tmp_path, "test", "--vars", _PENDING, "--select",
+                  "fact_inventory_snapshot_movements_reconcile", ok=False)
+    assert failed.returncode != 0
+    assert "Got 1 result" in failed.stdout
+    assert _live_rows(db) == live_before_r2
+    with duckdb.connect(str(db)) as con:
+        con.execute("insert into finance_pending.fact_inventory_snapshot select * from finance_pending.audit_fixture_backup")
+        con.execute("drop table finance_pending.audit_fixture_backup")
+    _publish_reference_candidate(tmp_path, db)
+    assert _reference_position(db) == (119, 0, 119, 119, "R2", 2026112200, None)
+    assert _reference_position(db, _UNMAPPED_A) == (4, 0, 4, 4, "R2", 2026112200, None)
+    assert _reference_position(db, _UNMAPPED_B) == (-3, 0, -3, 0, "R2", 2026112200, None)
+    with duckdb.connect(str(db)) as con:
+        assert con.execute(
+            "select snapshot_date_key, snapshot_hour, qty_delta_hour, quantity_on_hand "
+            "from finance.fact_inventory_snapshot where product_id = ? order by 1, 2",
+            [_REFERENCE_PRODUCT],
+        ).fetchall() == [(20261120, 9, 9, 124), (20261120, 10, -3, 121), (20261121, 11, -2, 119)]
+        assert con.execute(
+            "select product_id, ending_on_hand_qty from summary.inventory_daily_product_store "
+            "where product_key = -1 order by 1"
+        ).fetchall() == [(_UNMAPPED_A, 4), (_UNMAPPED_B, -3)]
+
+    _write_reference_silver(db, run=3)
+    assert _reference_position(db) == (119, 3, 122, 122, "R2", 2026112200, 2026112208)
+    with duckdb.connect(str(db)) as con:
+        con.execute(
+            "insert into marketing.dim_product (product_id, product_key, effective_from, effective_to, is_current) "
+            "values (?, 1234567, date '2026-11-21', null, true)",
+            [_UNMAPPED_A],
+        )
+    _build_reference_candidate(tmp_path, db)
+    _publish_reference_candidate(tmp_path, db)
+    assert _reference_position(db) == (122, 0, 122, 122, "R3", 2026112300, None)
+    assert _reference_position(db, _UNMAPPED_A) == (4, 0, 4, 4, "R3", 2026112300, None)
+    with duckdb.connect(str(db)) as con:
+        assert con.execute(
+            "select product_key, quantity_on_hand from finance.fact_inventory_snapshot where product_id = ?",
+            [_UNMAPPED_A],
+        ).fetchall() == [(1234567, 4)]
+        assert con.execute(
+            "select product_key, ending_on_hand_qty from summary.inventory_daily_product_store where product_id = ?",
+            [_UNMAPPED_A],
+        ).fetchall() == [(1234567, 4)]
+
+    _write_reference_silver(db, run=4)
+    _build_reference_candidate(tmp_path, db)
+    _publish_reference_candidate(tmp_path, db)
+    with duckdb.connect(str(db)) as con:
+        assert con.execute(
+            "select snapshot_date_key, ending_on_hand_qty, had_movement, movement_event_count, qty_delta_day "
+            "from summary.inventory_position_daily where product_id = ? and store_id = ? order by 1",
+            [_REFERENCE_PRODUCT, _REFERENCE_STORE],
+        ).fetchall() == [(20261120, 121, True, 4, 6), (20261121, 119, True, 1, -2),
+                          (20261122, 122, True, 1, 3), (20261123, 122, False, 0, 0)]
+        assert con.execute(
+            "select qty_delta_hour, movement_event_count, quantity_on_hand "
+            "from finance.fact_inventory_snapshot where product_id = ?",
+            [_UNMAPPED_B],
+        ).fetchall() == [(0, 0, 0)]
+    assert _reference_position(db, _UNMAPPED_B) == (0, 0, 0, 0, "R4", 2026112400, None)

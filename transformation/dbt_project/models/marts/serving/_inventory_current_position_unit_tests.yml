@@ -2,27 +2,23 @@ unit_tests:
   - name: inventory_current_position_adds_flink_hours_at_or_after_the_cutoff
     description: >
       The published cutoff is 10:00. P1's fact ends at 09:00, so Flink's 10:00
-      is added. P2's fact is at 12:00, which is already past 10:00, so only
-      Flink's 13:00 is added and 12:00 is not counted twice. P3's Flink 09:00
-      is before the cutoff, so it stays out.
+      is added. Ignore P2's retained legacy 12:00 observation outside the
+      canonical boundary and include both provisional hours. P3's Flink
+      09:00 is before the cutoff, so it stays out.
     model: inventory_current_position
     given:
       - input: ref('fact_inventory_snapshot')
         rows:
-          - {snapshot_date_key: 20261104, snapshot_hour: 9, product_key: 1, store_key: 1, quantity_on_hand: 100, is_estimated: false}
-          - {snapshot_date_key: 20261104, snapshot_hour: 12, product_key: 2, store_key: 1, quantity_on_hand: 50, is_estimated: false}
-          - {snapshot_date_key: 20261104, snapshot_hour: 8, product_key: 3, store_key: 1, quantity_on_hand: 20, is_estimated: false}
-      - input: ref('dim_product')
-        rows:
-          - {product_key: 1, product_id: P1}
-          - {product_key: 2, product_id: P2}
-          - {product_key: 3, product_id: P3}
+          - {snapshot_date_key: 20261104, snapshot_hour: 9, product_id: P1, store_key: 1, quantity_on_hand: 100, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 9, product_id: P2, store_key: 1, quantity_on_hand: 50, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 12, product_id: P2, store_key: 1, quantity_on_hand: 50, is_estimated: false}
+          - {snapshot_date_key: 20261104, snapshot_hour: 8, product_id: P3, product_key: -1, store_key: 1, quantity_on_hand: 20, is_estimated: false}
       - input: source('gold_finance', 'dim_store')
         rows:
           - {store_key: 1, store_id: S1}
       - input: source('gold_control', 'inventory_publication')
         rows:
-          - {closed_hour_exclusive: 2026110410}
+          - {closed_hour_exclusive: 2026110410, inventory_run_id: R1, coverage_status: INCOMPLETE}
       - input: source('silver', 'inventory_hourly')
         rows:
           - {snapshot_date_key: 20261104, snapshot_hour: 10, product_id: P1, store_id: S1, qty_delta_hour: -5}
@@ -36,9 +32,9 @@ unit_tests:
           - {product_id: P3, store_id: S1, opening_qty: 0}
     expect:
       rows:
-        - {product_id: P1, store_id: S1, published_on_hand_qty: 100, provisional_qty_delta: -5, current_on_hand_qty: 95, as_of_hour_key: 2026110410, is_provisional: true}
-        - {product_id: P2, store_id: S1, published_on_hand_qty: 50, provisional_qty_delta: 3, current_on_hand_qty: 53, as_of_hour_key: 2026110413, is_provisional: true}
-        - {product_id: P3, store_id: S1, published_on_hand_qty: 20, provisional_qty_delta: 0, current_on_hand_qty: 20, as_of_hour_key: 2026110408, is_provisional: false}
+        - {product_id: P1, store_id: S1, published_on_hand_qty: 100, provisional_qty_delta: -5, current_on_hand_qty: 95, as_of_hour_key: 2026110410, is_provisional: true, last_provisional_observed_hour_key: 2026110410, canonical_cutoff_hour_exclusive: 2026110410, canonical_inventory_run_id: R1, canonical_coverage_status: INCOMPLETE}
+        - {product_id: P2, store_id: S1, published_on_hand_qty: 50, provisional_qty_delta: 1, current_on_hand_qty: 51, as_of_hour_key: 2026110413, is_provisional: true, last_provisional_observed_hour_key: 2026110413, canonical_cutoff_hour_exclusive: 2026110410, canonical_inventory_run_id: R1, canonical_coverage_status: INCOMPLETE}
+        - {product_id: P3, store_id: S1, published_on_hand_qty: 20, provisional_qty_delta: 0, current_on_hand_qty: 20, as_of_hour_key: 2026110408, is_provisional: false, last_provisional_observed_hour_key: null, canonical_cutoff_hour_exclusive: 2026110410, canonical_inventory_run_id: R1, canonical_coverage_status: INCOMPLETE}
 
   - name: inventory_current_position_keeps_flink_until_the_cutoff_is_published
     description: >
@@ -49,16 +45,13 @@ unit_tests:
     given:
       - input: ref('fact_inventory_snapshot')
         rows:
-          - {snapshot_date_key: 20261104, snapshot_hour: 9, product_key: 1, store_key: 1, quantity_on_hand: 100, is_estimated: false}
-      - input: ref('dim_product')
-        rows:
-          - {product_key: 1, product_id: P1}
+          - {snapshot_date_key: 20261104, snapshot_hour: 9, product_id: P1, store_key: 1, quantity_on_hand: 100, is_estimated: false}
       - input: source('gold_finance', 'dim_store')
         rows:
           - {store_key: 1, store_id: S1}
       - input: source('gold_control', 'inventory_publication')
         rows:
-          - {closed_hour_exclusive: 2026110410}
+          - {closed_hour_exclusive: 2026110410, inventory_run_id: R1, coverage_status: INCOMPLETE}
       - input: source('silver', 'inventory_hourly')
         rows:
           - {snapshot_date_key: 20261104, snapshot_hour: 10, product_id: P1, store_id: S1, qty_delta_hour: -5}

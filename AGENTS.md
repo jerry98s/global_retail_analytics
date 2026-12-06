@@ -113,7 +113,7 @@ live on `main`.
 
 ## Current Airflow DAGs
 
-- `warehouse_daily_batch_pipeline` (01:15 UTC) — POS beside inventory Spark (`--mode inventory`), then dbt staging + **`marts.finance`** and `control.inventory_publication`; waits up to 2h for the catalog publish, then warns and continues (ADR-014). Incomplete inventory coverage holds the cutoff and warns; a failed inventory Spark step alerts, skips inventory staging, and publishes POS with inventory unchanged. After publish it promotes the live run's `inventory_frontier/published.json`, where the next inventory run starts. Param `acknowledge_kafka_loss` accepts partitions whose offsets expired from Kafka before Bronze had them.
+- `warehouse_daily_batch_pipeline` (01:15 UTC) — POS beside inventory Spark (`--mode inventory`), then dbt staging + **`marts.finance`** and `control.inventory_publication`; waits up to 2h for the catalog publish, then warns and continues (ADR-014). Incomplete coverage holds the cutoff. A failed Spark inventory step omits inventory from staging, audits, and WAP. Before Spark and after WAP, reconcile `inventory_frontier/published.json` against the live control row. Param `acknowledge_kafka_loss` accepts offsets that expired before Bronze captured them. See `docs/runbooks/inventory-publication.md`.
 - `marketing_hourly_customer_360_pipeline` — Spark `--mode hourly` (clickstream and identity) + **`marts.marketing`** / C360. Shares the `emr_spark` pool (size 1) with the warehouse Spark step: `airflow pools set emr_spark 1 "one Spark step at a time"`. Both submit only when no other Spark step is on the cluster. Airflow rejects `--mode all`.
 - `streaming_manual_flink_jobs`
 - `catalog_daily_product_scd2_refresh` — `dim_product` SCD2 at 00:00 UTC

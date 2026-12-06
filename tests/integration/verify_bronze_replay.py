@@ -2,14 +2,55 @@
 import json
 import sys
 import tempfile
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
+from uuid import UUID
 
-from pyspark.sql import SparkSession
+from pyspark.sql import SparkSession, functions as F
 
 from spark.identity_resolution.canonical_events import (
     canonicalize, offset_gaps, partition_coverage, promote_events, write_exports)
 from spark.identity_resolution.consumer_exports import new_run_id, read_current
+
+
+def verify_reference_inventory(spark, schema):
+    """Canonical R2 sees the late +4 and quarantines the missing-scanner -8."""
+    records = []
+    for offset, label, occurred, arrived, delta in (
+        (100, 1, "20 09:10", "20 09:10", -5),
+        (101, 2, "20 09:25", "20 09:25", 10),
+        (102, 1, "20 09:10", "20 09:30", -5),
+        (103, 3, "20 10:05", "20 10:05", -3),
+        (104, 5, "21 11:05", "21 11:05", -2),
+        (105, 4, "20 09:45", "21 12:10", 4),
+        (106, 7, "21 12:15", "21 12:15", -8),
+    ):
+        ts = datetime.fromisoformat(f"2026-11-{arrived}:00").replace(tzinfo=timezone.utc)
+        payload = {
+            "event_id": str(UUID(int=label)),
+            "event_time": f"2026-11-{occurred.replace(' ', 'T')}:00Z",
+            "product_id": "PROD-0001",
+            "store_id": "STORE-001",
+            "qty_delta": delta,
+            "event_type": "receipt" if delta > 0 else "sale_deduction",
+            "schema_version": "2.0.0",
+        }
+        if offset != 106:
+            payload["scanner_id"] = "SCANNER-01"
+        records.append((json.dumps(payload).encode(), b"reference", "test-v1",
+                        "inventory.events.v1", 0, offset, ts, ts, ts.date()))
+
+    raw = spark.createDataFrame(records, schema)
+    accepted, quarantined, duplicates = canonicalize(raw, "inventory")
+    assert raw.count() == 7
+    assert accepted.count() == accepted.select("event_id").distinct().count() == 5
+    assert [(r.kafka_offset, r.error_reason) for r in quarantined.collect()] == [(106, "missing_scanner_id")]
+    assert [(r.kafka_offset, r.duplicate_kind) for r in duplicates.collect()] == [(102, "business_duplicate")]
+    hourly = accepted.groupBy(F.date_format("event_time", "yyyyMMddHH").alias("hour")).agg(
+        F.sum("qty_delta").alias("delta")
+    ).orderBy("hour").collect()
+    assert [(row.hour, row.delta) for row in hourly] == [("2026112009", 9), ("2026112010", -3), ("2026112111", -2)]
+    print("PASS: reference inventory R2 captured 7, accepted 5, duplicated 1, quarantined 1")
 
 
 def main():
@@ -46,9 +87,9 @@ def main():
         assert {r.canonical_transport.kafka_offset for r in duplicates.collect()} == {1}
         # Inventory uses the same transport/business separation, without a TTL.
         def inv_event(qty, time='2001-01-01T00:00:00Z'):
-            return json.dumps(dict(event_id='I1', event_time=time,
-                store_id='s', product_id='p', qty_delta=qty, event_type='sale_deduction',
-                scanner_id='d', schema_version='1.0.0')).encode()
+            return json.dumps(dict(event_id='0806905c-5179-4839-a900-b9382cfa1350', event_time=time,
+                store_id='STORE-001', product_id='PROD-0001', qty_delta=qty, event_type='sale_deduction',
+                scanner_id='SCANNER-01', schema_version='2.0.0')).encode()
         inv = inv_event(-3)
         conflict = inv_event(97, '2001-01-01T00:01:00Z')
         inv_raw = spark.createDataFrame(
@@ -71,6 +112,7 @@ def main():
         coverage = {c.kafka_partition: (c.first_offset, c.last_offset, c.first_kafka_ts, c.last_kafka_ts)
                     for c in partition_coverage(two).collect()}
         assert coverage == {0: (10, 13, now, now), 1: (4, 4, later, later)}
+        verify_reference_inventory(spark, schema)
         # Repartitioning and replaying the same snapshot cannot change winners.
         again, _, _ = canonicalize(raw.repartition(3), 'clickstream')
         assert {(r.event_id, r.kafka_offset) for r in again.collect()} == {('E1', 1), ('late', 6)}

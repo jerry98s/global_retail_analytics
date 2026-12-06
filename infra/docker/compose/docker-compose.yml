@@ -93,6 +93,7 @@ services:
       INVENTORY_SILVER_WATERMARK_DELAY_SECONDS: ${INVENTORY_SILVER_WATERMARK_DELAY_SECONDS:-5}
     volumes:
       - ../../../streaming:/opt/streaming
+      - ../../../spark/identity_resolution/event_contract.py:/opt/inventory-contract/event_contract.py:ro
       # Host bind-mount so dbt/DuckDB can reuse Flink Iceberg Parquet without
       # docker cp. Path is repo-root .local/iceberg (see scripts/local/).
       - ../../../.local/iceberg:/tmp/iceberg

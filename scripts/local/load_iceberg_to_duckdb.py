@@ -40,7 +40,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 from datetime import date, timedelta
 from pathlib import Path
@@ -137,100 +136,76 @@ def _manifest_files(iceberg_dir: Path, name: str) -> list[Path]:
 
 
 def _latest_metadata(table_dir: Path) -> Path | None:
-    """Metadata file of the current snapshot, or None when the table is absent.
-
-    ``version-hint.text`` names the current file. The highest ``vN`` file is
-    the fallback. Nothing under ``data/`` is consulted.
-    """
+    """Pin a HadoopCatalog metadata version before reading any manifests."""
     meta = table_dir / "metadata"
     if not meta.is_dir():
         return None
     hint = meta / "version-hint.text"
-    if hint.is_file():
-        version = hint.read_text(encoding="utf-8").strip()
-        current = meta / f"v{version}.metadata.json"
-        if current.is_file():
-            return current
-    files = sorted(meta.glob("v*.metadata.json"))
-    return files[-1] if files else None
-
-
-_CONTAINER_WAREHOUSE = ("file:///tmp/iceberg", "file:/tmp/iceberg")
-
-
-def _host_uri(uri: str, iceberg_dir: Path) -> str:
-    """Map the Flink container warehouse onto the host directory.
-
-    Metadata written inside the compose container names files under
-    ``file:///tmp/iceberg``. That directory is the bind-mounted ``iceberg_dir``.
-    """
-    host = iceberg_dir.resolve().as_uri().rstrip("/")
-    for prefix in _CONTAINER_WAREHOUSE:
-        if uri.startswith(prefix):
-            return host + uri[len(prefix):]
-    return uri
+    if not hint.is_file():
+        if any(meta.glob("v*.metadata.json")):
+            raise FileNotFoundError(f"Iceberg version hint is missing: {hint}")
+        return None
+    version = int(hint.read_text(encoding="utf-8").strip())
+    current = meta / f"v{version}.metadata.json"
+    if not current.is_file():
+        raise FileNotFoundError(f"Iceberg version hint lists missing metadata: {current}")
+    # HadoopCatalog first commits the final vN filename, then updates the hint.
+    while (next_version := meta / f"v{version + 1}.metadata.json").is_file():
+        current = next_version
+        version += 1
+    return current
 
 
 def _host_path(uri: str, iceberg_dir: Path) -> Path:
-    rewritten = _host_uri(uri, iceberg_dir)
-    parsed = urlparse(rewritten)
-    if parsed.scheme == "file":
-        return Path(url2pathname(parsed.path))
-    return Path(rewritten)
+    """Resolve the container's local Iceberg URI under the mounted warehouse."""
+    parsed = urlparse(uri)
+    prefix = "/tmp/iceberg/"
+    if parsed.scheme != "file" or parsed.netloc or not parsed.path.startswith(prefix):
+        raise ValueError(f"Iceberg location is outside the mounted warehouse: {uri}")
+    root = iceberg_dir.resolve()
+    path = (root / url2pathname(parsed.path[len(prefix):])).resolve()
+    if not path.is_relative_to(root):
+        raise ValueError(f"Iceberg location is outside the mounted warehouse: {uri}")
+    return path
 
 
-# Iceberg stores file locations as UTF-8 strings inside Avro manifests. Reading
-# those strings keeps the loader off pyiceberg's file IO, which rejects Windows
-# file URIs. Flink's hourly sink is append-only, so a parquet path in the
-# current snapshot's manifests is a live file.
-_URI_IN_MANIFEST = re.compile(rb"file:/(?:[\x20-\x7e])+?\.(?:parquet|avro)")
+def _snapshot_files(metadata: Path, iceberg_dir: Path) -> tuple[dict | None, list[Path]]:
+    """Read actual Iceberg manifest status and content from the pinned snapshot."""
+    from fastavro import reader
 
-
-def _uris_ending(data: bytes, suffix: str) -> list[str]:
-    needle = suffix.encode("ascii")
-    found: list[str] = []
-    for match in _URI_IN_MANIFEST.findall(data):
-        if not match.endswith(needle):
-            continue
-        uri = match.decode("ascii")
-        if uri not in found:
-            found.append(uri)
-    return found
-
-
-def _snapshot_files(metadata: Path, iceberg_dir: Path) -> list[Path]:
-    """Parquet files the current snapshot's manifest list names."""
     doc = json.loads(metadata.read_text(encoding="utf-8"))
+    if doc["format-version"] not in (1, 2):
+        raise ValueError("Local inventory_hourly supports Iceberg format v1 and v2")
+    snapshots = doc["snapshots"]
     current = doc.get("current-snapshot-id")
-    manifest_list = next(
-        (
-            snap.get("manifest-list")
-            for snap in doc.get("snapshots") or []
-            if snap.get("snapshot-id") == current
-        ),
-        None,
-    )
-    if not manifest_list:
-        return []
-    manifest_list_path = _host_path(str(manifest_list), iceberg_dir)
-    if not manifest_list_path.is_file():
-        raise FileNotFoundError(
-            f"silver.inventory_hourly manifest list is missing: {manifest_list_path}"
-        )
-    files: list[Path] = []
-    seen: set[str] = set()
-    for manifest_uri in _uris_ending(manifest_list_path.read_bytes(), "avro"):
-        manifest_path = _host_path(manifest_uri, iceberg_dir)
-        if not manifest_path.is_file():
-            raise FileNotFoundError(
-                f"silver.inventory_hourly manifest is missing: {manifest_path}"
-            )
-        for data_uri in _uris_ending(manifest_path.read_bytes(), "parquet"):
-            if data_uri in seen:
-                continue
-            seen.add(data_uri)
-            files.append(_host_path(data_uri, iceberg_dir))
-    return files
+    if current in (None, -1):
+        if snapshots:
+            raise ValueError(f"Iceberg metadata has snapshots but no current snapshot: {metadata}")
+        return None, []
+    snapshot = next((snap for snap in snapshots if snap["snapshot-id"] == current), None)
+    if snapshot is None:
+        raise ValueError(f"Iceberg current snapshot {current} is missing from {metadata}")
+
+    if snapshot.get("manifest-list"):
+        with _host_path(snapshot["manifest-list"], iceberg_dir).open("rb") as stream:
+            manifests = [record["manifest_path"] for record in reader(stream)]
+    else:
+        manifests = snapshot["manifests"]
+    files: set[Path] = set()
+    for uri in manifests:
+        with _host_path(uri, iceberg_dir).open("rb") as stream:
+            for entry in reader(stream):
+                if entry["status"] == 2:  # DELETED data or delete-file entry
+                    continue
+                if entry["status"] not in (0, 1):  # EXISTING, ADDED
+                    raise ValueError(f"Unsupported Iceberg manifest status {entry['status']}")
+                data_file = entry["data_file"]
+                if data_file.get("content", 0) != 0:
+                    raise ValueError("Local inventory_hourly cannot apply Iceberg position or equality delete files")
+                if data_file["file_format"].upper() != "PARQUET":
+                    raise ValueError(f"Unsupported hourly data format {data_file['file_format']}")
+                files.add(_host_path(data_file["file_path"], iceberg_dir))
+    return snapshot, sorted(files)
 
 
 def _load_hourly(con, iceberg_dir: Path, *, required: bool) -> int:
@@ -245,12 +220,16 @@ def _load_hourly(con, iceberg_dir: Path, *, required: bool) -> int:
         con.execute("DROP TABLE IF EXISTS silver.inventory_hourly")
         log.warning("table_empty_skipped", schema="silver", table="inventory_hourly")
         return 0
-    files = _snapshot_files(metadata, iceberg_dir)
+    snapshot, files = _snapshot_files(metadata, iceberg_dir)
     missing = [str(path) for path in files if not path.is_file()]
     if missing:
         raise FileNotFoundError(
             "silver.inventory_hourly snapshot lists missing files: " + ", ".join(missing)
         )
+    snapshot_evidence = {
+        "snapshot_id": snapshot.get("snapshot-id") if snapshot else None,
+        "snapshot_timestamp_ms": snapshot.get("timestamp-ms") if snapshot else None,
+    }
     if not files:
         con.execute(
             """
@@ -265,17 +244,17 @@ def _load_hourly(con, iceberg_dir: Path, *, required: bool) -> int:
             )
             """
         )
-        log.info("table_loaded", schema="silver", table="inventory_hourly", rows=0, files=0)
+        log.info("table_loaded", schema="silver", table="inventory_hourly", rows=0, files=0, **snapshot_evidence)
         return 0
-    paths_sql = ", ".join("'" + str(path).replace("\\", "/") + "'" for path in files)
     con.execute(
-        f"""
-        CREATE OR REPLACE TABLE silver.inventory_hourly AS
-        SELECT * FROM read_parquet([{paths_sql}], union_by_name=true)
         """
+        CREATE OR REPLACE TABLE silver.inventory_hourly AS
+        SELECT * FROM read_parquet(?, union_by_name=true)
+        """,
+        [[str(path) for path in files]],
     )
     n = con.execute("SELECT COUNT(*) FROM silver.inventory_hourly").fetchone()[0]
-    log.info("table_loaded", schema="silver", table="inventory_hourly", rows=n, files=len(files))
+    log.info("table_loaded", schema="silver", table="inventory_hourly", rows=n, files=len(files), **snapshot_evidence)
     return int(n)
 
 

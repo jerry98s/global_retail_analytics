@@ -35,14 +35,13 @@ Flink watermark (60s) and the lateness allowance (3600s) have passed it, so at
 01:15 the whole previous day closes (00:14 floors to 00:00).
 
 Inventory (ADR-012): the Spark step waits until no other Spark step is on the
-EMR cluster and submits only then. If it does not finish, POS and returns
-still publish: `inventory_spark_outcome` alerts and staging, the dbt build,
-and the audit exclude the inventory models. POS staging still runs, inventory
-Gold stays at the last publish, and the cutoff holds. After the publish, `promote_inventory_frontier` marks the live
-run's frontier as the next run's starting point. Run param
+EMR cluster and repairs the frontier from the live control row before submit.
+If inventory Spark does not finish, `inventory_spark_outcome` alerts and
+records the hold. Staging, model build, audits and WAP omit inventory.
+POS can publish with the prior inventory fact and cutoff still live.
+After WAP, `promote_inventory_frontier` reconciles to the newly live run. Run param
 `acknowledge_kafka_loss` lists partitions whose offsets expired from Kafka
-before Bronze captured them (the Spark log names them); only that run accepts
-the loss.
+before Bronze captured them. The frontier preserves the accepted loss evidence.
 
 Catalog dependency (ADR-014): `wait_for_catalog_publish` waits up to two hours
 for the same day's `catalog_daily_product_scd2_refresh.wap_publish_dim_product`
@@ -161,6 +160,7 @@ OWNED_SELECT = (
 INVENTORY_HOLD = (
     "{{ inventory_hold_exclude(ti.xcom_pull(task_ids='" + INVENTORY_OUTCOME_TASK_ID + "')) }}"
 )
+INVENTORY_OUTCOME = "{{ ti.xcom_pull(task_ids='" + INVENTORY_OUTCOME_TASK_ID + "') }}"
 
 # Audits must cover exactly what this DAG built. A bare `dbt test` would also run
 # marketing suites whose pending tables this DAG never clones.
@@ -397,6 +397,7 @@ with DAG(
         op_kwargs       = {
             "cluster_id": "{{ var.value.emr_cluster_id }}",
             "steps":      [spark_step("inventory")],
+            "reconcile_inventory": True,
         },
         pool            = SPARK_POOL,
     )
@@ -454,6 +455,7 @@ with DAG(
     wap_clone = PythonOperator(
         task_id         = "wap_clone_live_to_pending",
         python_callable = clone_finance_summary_task,
+        op_kwargs       = {"inventory_outcome": INVENTORY_OUTCOME},
     )
 
     # A restatement run adds pos_restate_from / pos_restate_to (and any
@@ -475,13 +477,17 @@ with DAG(
     row_count_reconcile = PythonOperator(
         task_id          = "row_count_reconciliation",
         python_callable  = reconcile_gold_row_counts_task,
-        op_kwargs        = {"scope": "finance", "tables": OWNED_TABLES, "save_baseline": False},
+        op_kwargs        = {
+            "scope": "finance", "tables": OWNED_TABLES, "save_baseline": False,
+            "inventory_outcome": INVENTORY_OUTCOME,
+        },
     )
 
     # Audit gate passed — atomically promote pending marts into live schemas.
     wap_publish = PythonOperator(
         task_id         = "wap_publish_gold",
         python_callable = publish_finance_summary_task,
+        op_kwargs       = {"inventory_outcome": INVENTORY_OUTCOME},
     )
 
     redshift_analyze = RedshiftDataOperator(
@@ -510,7 +516,7 @@ with DAG(
 
     # Views are never WAP-published, so the serving view is built after publish
     # against live Gold. It reads silver.inventory_hourly at query time, so it
-    # follows each hourly export without another run of this DAG.
+    # follows each committed Flink snapshot without another run of this DAG.
     dbt_serving = _dbt_step(
         "dbt_inventory_serving_refresh", "build", "inventory_current_position"
     )
@@ -523,8 +529,8 @@ with DAG(
     )
 
     # The next inventory run starts from the run now live in
-    # control.inventory_publication. A failure alerts; the next run then
-    # starts from the previous published frontier and rechecks more offsets.
+    # control.inventory_publication. If promotion fails, the inventory Spark
+    # submit preflight repairs the pointer from the committed live row.
     promote_frontier = PythonOperator(
         task_id         = "promote_inventory_frontier",
         python_callable = promote_published_frontier_task,

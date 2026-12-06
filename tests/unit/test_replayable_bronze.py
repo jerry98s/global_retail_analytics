@@ -27,11 +27,17 @@ def click(**changes):
 @pytest.mark.parametrize('payload,reason', [
     (None, 'tombstone'), (b'\xff', 'invalid_utf8'),
     (b'{oops', 'invalid_json'), (b'[]', 'invalid_envelope'),
-    (b'{"event_id":"a","event_id":"b"}', 'invalid_json'),
-    (b'{"properties":{"value":1e400}}', 'invalid_json'),
 ])
 def test_invalid_records_have_explicit_quarantine_reason(payload, reason):
     assert parser()(payload, 'clickstream')['error_reason'] == reason
+
+
+@pytest.mark.parametrize('payload', [
+    b'{"event_id":"a","event_id":"b"}',
+    b'{"qty_delta":1e400}',
+])
+def test_inventory_rejects_ambiguous_or_nonfinite_json(payload):
+    assert parser()(payload, 'inventory')['error_reason'] == 'invalid_json'
 
 
 def test_old_events_are_valid_and_normalized_to_utc_without_lateness_filter():
@@ -101,11 +107,50 @@ def test_v13_accepts_well_formed_evidence(changes):
     assert parser()(v13(**changes), 'clickstream')['error_reason'] is None
 
 
-def test_inventory_requires_integer_delta():
-    payload = json.dumps(dict(event_id='I1', event_time='2026-09-17T00:00:00Z',
-        store_id='S1', product_id='P1', qty_delta=True, event_type='receipt',
-        scanner_id='D1', schema_version='1.0.0')).encode()
-    assert parser()(payload, 'inventory')['error_reason'] == 'invalid_qty_delta'
+def inventory(**changes):
+    value = dict(event_id='0806905c-5179-4839-a900-b9382cfa1350',
+                 event_time='2026-09-17T00:00:00Z', store_id='STORE-001',
+                 product_id='PROD-0001', qty_delta=-3, event_type='receipt',
+                 scanner_id='SCANNER-01', schema_version='2.0.0')
+    return json.dumps({**value, **changes}).encode()
+
+
+@pytest.mark.parametrize('changes,reason', [
+    ({'event_id': 'I1'}, 'invalid_event_id'),
+    ({'store_id': 'S1'}, 'invalid_store_id'),
+    ({'product_id': 'P1'}, 'invalid_product_id'),
+    ({'scanner_id': 'D1'}, 'invalid_scanner_id'),
+    ({'scanner_id': None}, 'missing_scanner_id'),
+    ({'event_time': '2026-09-17T00:00:00'}, 'invalid_event_time'),
+    ({'event_time': '2026-09-17T00:00:00+00:99'}, 'invalid_event_time'),
+    ({'event_time': '2026-09-17 00:00:00Z'}, 'invalid_event_time'),
+    ({'event_time': '2026-02-30T00:00:00Z'}, 'invalid_event_time'),
+    ({'qty_delta': True}, 'invalid_qty_delta'),
+    ({'qty_delta': '3'}, 'invalid_qty_delta'),
+    ({'qty_delta': 3.0}, 'invalid_qty_delta'),
+    ({'qty_delta': 2**31}, 'invalid_qty_delta'),
+    ({'qty_delta': -(2**31)-1}, 'invalid_qty_delta'),
+    ({'schema_version': '1.0.0'}, 'invalid_schema_version'),
+    ({'schema_version': '3.0.0'}, 'invalid_schema_version'),
+    ({'event_type': 'shipment'}, 'invalid_event_type'),
+    ({'is_late': 'false'}, 'invalid_is_late'),
+    ({'is_late': 0}, 'invalid_is_late'),
+    ({'is_late': None}, 'invalid_is_late'),
+])
+def test_invalid_inventory_is_quarantined(changes, reason):
+    assert parser()(inventory(**changes), 'inventory')['error_reason'] == reason
+
+
+def test_inventory_parses_supported_version_and_timestamp_without_sign_restrictions():
+    result = parser()(inventory(schema_version='2.1.0', is_late=True,
+                                event_time='2026-09-17T00:30:00.25+08:00'), 'inventory')
+    assert result['error_reason'] is None
+    assert result['qty_delta'] == -3  # No business rule restricts the sign of a receipt.
+    assert result['is_late'] is True
+    assert result['event_time'] == '2026-09-16T16:30:00.250000'
+    assert result['event_date'] == '2026-09-16'
+    assert parser()(inventory(qty_delta=-(2**31)), 'inventory')['is_late'] is False
+    assert parser()(inventory(qty_delta=2**31 - 1), 'inventory')['error_reason'] is None
 
 
 @pytest.mark.parametrize('stream', ['clickstream', 'inventory'])
@@ -169,8 +214,19 @@ def test_cloud_flink_step_quotes_and_forwards_source_incarnation():
     rendered = environment.from_string(template).render(var={'value': {'bronze_source_system': source_id}})
     tokens = shlex.split(rendered)
     assert 'BRONZE_SOURCE_SYSTEM=' + source_id in tokens
+    assert '/opt/flink-config-src/flink_jobs/event_contract.py' not in tokens
     script = tokens.index('/opt/flink-config-src/bin/submit_flink_job.sh')
     assert tokens[script + 1:script + 3] == ['clicks', 'clickstream_bronze_job.py']
+
+    template = namespace['_flink_step']('inventory-hourly', 'inventory_silver_job.py')['HadoopJarStep']['Args'][2]
+    rendered = environment.from_string(template).render(var={'value': {'artifacts_bucket': 'bundle'}})
+    tokens = shlex.split(rendered)
+    copy = tokens.index('s3://bundle/spark/identity_resolution/event_contract.py')
+    assert tokens[copy - 4:copy + 2] == [
+        '&&', 'aws', 's3', 'cp', 's3://bundle/spark/identity_resolution/event_contract.py',
+        '/opt/flink-config-src/flink_jobs/event_contract.py',
+    ]
+    assert copy < tokens.index('/opt/flink-config-src/bin/submit_flink_job.sh')
 
 
 def test_submit_script_forwards_every_config_variable_to_yarn_containers():

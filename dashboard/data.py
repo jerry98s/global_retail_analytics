@@ -8,8 +8,8 @@ Three modes, selected by the ``DASHBOARD_MODE`` environment variable:
 * ``duckdb`` — query the same Gold/serving tables in the local dbt DuckDB file
   (``DASHBOARD_DUCKDB_PATH``, default
   ``transformation/dbt_project/local_retail.duckdb``), read-only.
-* ``local`` — read the Parquet files written by the local Flink jobs into the
-  Iceberg warehouse directory (``LOCAL_ICEBERG_DIR``, default ``/tmp/iceberg``).
+* ``local`` — inspect the local clickstream export and committed Flink Iceberg
+  inventory snapshot (``LOCAL_ICEBERG_DIR``, default ``/tmp/iceberg``).
 
 Sales, inventory and session metrics come from the dbt semantic layer: the SQL
 in ``semantic_queries.py`` is compiled by MetricFlow (ADR-013) per dialect, so
@@ -42,7 +42,6 @@ _DEFAULT_DUCKDB_PATH = (
 # Local Iceberg paths relative to LOCAL_ICEBERG_DIR — see docs/data-model/naming-conventions.md
 _LOCAL_TABLES = {
     "clickstream": "consumer_current/clickstream_events",
-    "inventory": "silver/inventory_hourly/data",
 }
 
 
@@ -60,13 +59,17 @@ def _local_dir() -> str:
 
 
 def load_local_table(name: str) -> pd.DataFrame:
-    """Read a local Iceberg table's Parquet data files into a DataFrame.
+    """Read a local stream export or the committed Iceberg inventory snapshot."""
+    if name == "inventory":
+        import duckdb
+        from scripts.local.load_iceberg_to_duckdb import _load_hourly
 
-    Returns an empty DataFrame when no Parquet files exist yet (e.g. the Flink
-    job has not produced a committed snapshot).
-    """
+        with duckdb.connect() as conn:
+            _load_hourly(conn, Path(_local_dir()), required=True)
+            return conn.execute("select * from silver.inventory_hourly").df()
+
     if name not in _LOCAL_TABLES:
-        raise ValueError(f"Unknown local table '{name}'. Choices: {sorted(_LOCAL_TABLES)}")
+        raise ValueError(f"Unknown local table '{name}'. Choices: clickstream, inventory")
     # Iceberg identity partitions nest under data/event_date=.../ — recursive glob.
     pattern = os.path.join(_local_dir(), _LOCAL_TABLES[name], "**", "*.parquet")
     files = sorted(glob.glob(pattern, recursive=True))
@@ -186,14 +189,23 @@ SHARED_DEVICES = """
 
 # Speed-layer read (ADR-012): published balance plus Flink hours after it.
 INVENTORY_LIVE = """
-    SELECT SUM(published_on_hand_qty) AS published_on_hand_qty,
+    WITH stock AS (
+        SELECT SUM(published_on_hand_qty) AS published_on_hand_qty,
            SUM(provisional_qty_delta) AS provisional_qty_delta,
            SUM(current_on_hand_qty) AS current_on_hand_qty,
            SUM(current_available_qty) AS current_available_qty,
-           MAX(published_hour_key) AS published_hour_key,
-           MAX(as_of_hour_key) AS as_of_hour_key,
+           MAX(as_of_hour_key) AS last_observation_hour_key,
            SUM(CASE WHEN is_provisional THEN 1 ELSE 0 END) AS provisional_pairs
-    FROM serving.inventory_current_position
+        FROM serving.inventory_current_position
+    ),
+    publication AS (
+        SELECT MAX(closed_hour_exclusive) AS canonical_cutoff_hour_exclusive,
+               MAX(published_at) AS canonical_published_at,
+               COALESCE(MAX(coverage_status), 'UNAVAILABLE') AS canonical_coverage_status
+        FROM control.inventory_publication
+    )
+    SELECT stock.*, publication.*
+    FROM stock CROSS JOIN publication
 """
 
 
@@ -292,16 +304,7 @@ def format_snapshot_hour(hour: int | float | str) -> str:
 
 
 def enrich_inventory_snapshots(df: pd.DataFrame) -> pd.DataFrame:
-    """Add human-readable snapshot columns and drop raw warehouse keys from view.
-
-    Accepts both schemas:
-      * Redshift ``finance.fact_inventory_snapshot`` — already has
-        ``quantity_on_hand`` (running balance) and ``quantity_available``.
-      * Local silver ``silver.inventory_hourly`` — has ``qty_delta_hour`` and
-        ``qty_received_hour`` (per-hour deltas, NOT running balances). We
-        compute the running balance here so downstream display code can treat
-        both modes uniformly.
-    """
+    """Add human-readable hours to inventory observations."""
     if df.empty:
         return df
 
@@ -312,27 +315,6 @@ def enrich_inventory_snapshots(df: pd.DataFrame) -> pd.DataFrame:
         out["snapshot_time"] = out["snapshot_hour"].map(format_snapshot_hour)
     if "snapshot_date" in out.columns and "snapshot_time" in out.columns:
         out["snapshot_at"] = out["snapshot_date"] + " " + out["snapshot_time"]
-
-    # Local-silver path: derive running balance from hourly deltas.
-    # Mirrors what dbt computes in fact_inventory_snapshot.sql so the dashboard
-    # shows the same numbers in both modes.
-    if (
-        "quantity_on_hand" not in out.columns
-        and "qty_delta_hour" in out.columns
-        and "snapshot_date_key" in out.columns
-        and "snapshot_hour" in out.columns
-    ):
-        group_cols = [
-            c for c in ("product_id", "store_id") if c in out.columns
-        ]
-        ordered = out.sort_values(
-            group_cols + ["snapshot_date_key", "snapshot_hour"]
-        )
-        ordered["quantity_on_hand"] = ordered.groupby(group_cols)[
-            "qty_delta_hour"
-        ].cumsum()
-        ordered["quantity_available"] = ordered["quantity_on_hand"].clip(lower=0)
-        out = ordered
 
     preferred = [
         "snapshot_at",
@@ -349,23 +331,3 @@ def enrich_inventory_snapshots(df: pd.DataFrame) -> pd.DataFrame:
     cols = [c for c in preferred if c in out.columns]
     cols += [c for c in out.columns if c not in cols and c not in ("snapshot_date_key", "snapshot_hour")]
     return out[cols]
-
-
-def inventory_snapshot_summary(df: pd.DataFrame) -> pd.DataFrame:
-    """Aggregate inventory totals per snapshot window for charts."""
-    enriched = enrich_inventory_snapshots(df)
-    if enriched.empty or "snapshot_at" not in enriched.columns:
-        return pd.DataFrame()
-    agg = {
-        "quantity_on_hand": "sum",
-        "quantity_available": "sum",
-    }
-    if "product_id" in enriched.columns:
-        agg["product_id"] = "count"
-    summary = (
-        enriched.groupby("snapshot_at", as_index=False)
-        .agg(agg)
-        .rename(columns={"product_id": "sku_count"})
-        .sort_values("snapshot_at")
-    )
-    return summary

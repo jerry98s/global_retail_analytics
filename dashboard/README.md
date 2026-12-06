@@ -28,7 +28,10 @@ cd transformation/dbt_project; ..\..\.venv\Scripts\dbt.exe parse --profiles-dir 
 
 ## Local Iceberg (Docker)
 
-Reads the local Iceberg Parquet written by Flink and Spark.
+Reads the current committed Flink Iceberg inventory snapshot through the same
+reader as the DuckDB bridge. Local raw inventory charts show movement deltas.
+Use local Gold mode for stock balances that include opening counts and
+canonical corrections.
 
 ```powershell
 docker compose -f infra/docker/compose/docker-compose.yml -f infra/docker/compose/docker-compose.dashboard.yml up -d --build dashboard

@@ -10,8 +10,8 @@ Local default path reuses Flink Iceberg Parquet for dbt:
 | Source | Upstream | Local dbt input |
 |---|---|---|
 | `bronze.clickstream_events` | Flink `clickstream_bronze_job` | `.local/iceberg/...` Parquet |
-| `bronze.inventory_events` | Flink `inventory_bronze_job` | `.local/iceberg/...` Parquet |
-| `silver.inventory_hourly` | Flink `inventory_silver_job` (1‑min window locally) | `.local/iceberg/...` Parquet |
+| `bronze.inventory_records` | Flink `inventory_bronze_job` | Iceberg raw delivery ledger |
+| `silver.inventory_hourly` | Flink `inventory_silver_job` (one-minute window locally) | Committed Iceberg snapshot, copied by the DuckDB bridge |
 | `bronze.pos_transactions` | `generate_pos_parquet --output-dir` (no local Flink POS job) | `.local/iceberg/bronze/pos_transactions/` |
 | `bronze.pos_returns` | `generate_pos_returns_parquet` from the POS files, same `-Task pos-parquet` run | `.local/iceberg/bronze/pos_returns/` |
 | `finance.dim_date` / `dim_store` | No stream | **dbt seeds only** |
@@ -66,7 +66,6 @@ from pathlib import Path
 import pyarrow.parquet as pq
 for name, path in {
     'clickstream_events': Path('/tmp/iceberg/bronze/clickstream_events/data'),
-    'inventory_hourly': Path('/tmp/iceberg/silver/inventory_hourly/data'),
 }.items():
     files = sorted(path.glob('*.parquet'))
     print(f'{name}: {len(files)} parquet files')
@@ -132,55 +131,34 @@ print(click.head(10).to_string(index=False))
 
 ## Inventory Queries
 
-Show inventory totals (hourly deltas, NOT running balances):
+Run the Iceberg bridge to refresh DuckDB before inspecting the speed layer.
+The [inventory runbook](inventory-publication.md#local-refresh) shows the
+isolated refresh command. Query the committed table in the target database.
 
-```powershell
-docker compose -f infra/docker/compose/docker-compose.yml exec -T flink-taskmanager python3 -c "
-from pathlib import Path
-import pyarrow.parquet as pq
-inv = pq.read_table([str(f) for f in Path('/tmp/iceberg/silver/inventory_hourly/data').glob('*.parquet')]).to_pandas()
-print('rows:', len(inv))
-print(inv[['qty_delta_hour', 'qty_received_hour']].sum().to_string())
-"
+```sql
+select count(*) as observations, sum(qty_delta_hour) as net_units,
+       sum(qty_received_hour) as positive_units
+from silver.inventory_hourly;
+
+select snapshot_date_key, snapshot_hour, product_id, store_id, qty_delta_hour
+from silver.inventory_hourly
+order by qty_delta_hour desc
+limit 20;
+
+select product_id, store_id, current_on_hand_qty,
+       canonical_cutoff_hour_exclusive, canonical_coverage_status,
+       last_provisional_observed_hour_key
+from serving.inventory_current_position
+order by current_on_hand_qty
+limit 20;
 ```
 
-Show highest inventory snapshots by hourly delta (limit 20):
-
-```powershell
-docker compose -f infra/docker/compose/docker-compose.yml exec -T flink-taskmanager python3 -c "
-from pathlib import Path
-import pyarrow.parquet as pq
-inv = pq.read_table([str(f) for f in Path('/tmp/iceberg/silver/inventory_hourly/data').glob('*.parquet')]).to_pandas()
-print(inv.sort_values('qty_delta_hour', ascending=False).head(20).to_string(index=False))
-"
-```
-
-Show negative on-hand hourly deltas (limit 20):
-
-```powershell
-docker compose -f infra/docker/compose/docker-compose.yml exec -T flink-taskmanager python3 -c "
-from pathlib import Path
-import pyarrow.parquet as pq
-inv = pq.read_table([str(f) for f in Path('/tmp/iceberg/silver/inventory_hourly/data').glob('*.parquet')]).to_pandas()
-negative = inv[inv['qty_delta_hour'] < 0].sort_values('qty_delta_hour')
-print(negative.head(20).to_string(index=False))
-"
-```
-
-Show sample inventory rows (limit 10):
-
-```powershell
-docker compose -f infra/docker/compose/docker-compose.yml exec -T flink-taskmanager python3 -c "
-from pathlib import Path
-import pyarrow.parquet as pq
-inv = pq.read_table([str(f) for f in Path('/tmp/iceberg/silver/inventory_hourly/data').glob('*.parquet')]).to_pandas()
-print(inv.head(10).to_string(index=False))
-"
-```
+The first two queries describe movement deltas. Current on-hand comes from
+serving after the canonical WAP release and the view build.
 
 ## Direct File Checks
 
-List all local Parquet files:
+List physical files for storage diagnostics. A file listing includes superseded or orphan Iceberg files:
 
 ```powershell
 docker compose -f infra/docker/compose/docker-compose.yml exec flink-taskmanager bash -lc "find /tmp/iceberg -name '*.parquet' -type f | sort"

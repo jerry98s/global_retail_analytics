@@ -130,6 +130,7 @@ def reconcile_gold_row_counts(
     tables: list[str],
     acknowledge_shrink: Iterable[str] = (),
     save_baseline: bool = True,
+    held_tables: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Gate one DAG's pending Gold tables against that DAG's baseline.
 
@@ -150,8 +151,9 @@ def reconcile_gold_row_counts(
             + ", ".join(unknown)
         )
 
-    current = _query_row_counts(conn, tables)
     baseline = _load_baseline(var_get, scope, tables)
+    held = set(held_tables)
+    current = _query_row_counts(conn, [table for table in tables if table not in held])
     threshold = _resolve_threshold(var_get)
 
     deltas: dict[str, dict[str, Any]] = {}
@@ -194,7 +196,7 @@ def reconcile_gold_row_counts(
             "status": status,
         }
 
-    candidate = None if blocked else dict(current)
+    candidate = None if blocked else {**{k: v for k, v in baseline.items() if k in held}, **current}
     if candidate is not None and save_baseline:
         var_set(baseline_var_name(scope), json.dumps(candidate))
         log.info("Baseline updated for %s.", scope)
@@ -258,6 +260,7 @@ def _airflow_entrypoint(
     scope: str,
     tables: list[str],
     save_baseline: bool = True,
+    inventory_outcome: str | None = None,
     **context: Any,
 ) -> dict[str, Any]:
     """Airflow PythonOperator entrypoint.
@@ -272,6 +275,11 @@ def _airflow_entrypoint(
     from metadata_airflow import redshift_password
 
     acknowledge = (context.get("params") or {}).get("acknowledge_shrink") or []
+    held_tables = []
+    if scope == "finance" and inventory_outcome == "held":
+        from wap_publish import FINANCE_INVENTORY_TABLES
+
+        held_tables = [f"{schema}.{table}" for schema, table in FINANCE_INVENTORY_TABLES]
     conn = redshift_connector.connect(
         host=Variable.get("redshift_host"),
         port=int(Variable.get("redshift_port", default_var="5439")),
@@ -291,6 +299,7 @@ def _airflow_entrypoint(
             tables=tables,
             acknowledge_shrink=acknowledge,
             save_baseline=save_baseline,
+            held_tables=held_tables,
         )
         _emit_metadata(result, context)
     finally:

@@ -1,7 +1,7 @@
-"""Replay-time event validation. Original bytes always remain in Bronze.
+"""Canonical event validation. Original bytes always remain in Bronze.
 
-Schema/business interpretation belongs here, never in the raw capture sink.
-Returns JSON-compatible typed fields for the Spark worker UDF.
+Spark and the provisional inventory job use the same inventory parser.
+Returns JSON-compatible typed fields without requiring either engine.
 """
 from __future__ import annotations
 
@@ -13,10 +13,32 @@ from datetime import datetime, timezone
 CLICKSTREAM_TYPES = {'page_view', 'product_view', 'search', 'add_to_cart',
                     'remove_from_cart', 'checkout_start', 'checkout', 'login', 'logout', 'error'}
 INVENTORY_TYPES = {'sale_deduction', 'receipt', 'adjustment', 'transfer'}
+INVENTORY_ID_PATTERNS = {
+    'event_id': re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', re.IGNORECASE),
+    'store_id': re.compile(r'STORE-[0-9]{3}'),
+    'product_id': re.compile(r'PROD-[0-9]{4}'),
+    'scanner_id': re.compile(r'SCANNER-[0-9]{2}'),
+}
+INVENTORY_VERSION = re.compile(r'2\.[0-9]+\.[0-9]+')
+INVENTORY_TIME = re.compile(
+    r'([0-9]{4}-[0-9]{2}-[0-9]{2})[Tt]([0-9]{2}:[0-9]{2}:[0-9]{2})'
+    r'(?:\.([0-9]+))?([Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])'
+)
 # Envelope 1.3.0 adds session_instance_id and the identity/consent evidence
 # rules below. Older events replay unchanged with session_instance_id NULL.
 CLICKSTREAM_V13 = (1, 3, 0)
 CONSENT_FLAGS = ('marketing_consent', 'analytics_consent')
+
+
+def _inventory_timestamp(value: str) -> datetime:
+    match = INVENTORY_TIME.fullmatch(value)
+    if match is None:
+        raise ValueError('Inventory event_time must have an explicit RFC 3339 timezone')
+    date, time, fraction, zone = match.groups()
+    # Six digits work on the older Python runtime used in EMR as well as locally.
+    microseconds = (fraction or '').ljust(6, '0')[:6]
+    offset = '+00:00' if zone.lower() == 'z' else zone
+    return datetime.fromisoformat(f'{date}T{time}.{microseconds}{offset}')
 
 
 def _clickstream_v13_error(event: dict, properties: dict, customer: str | None) -> str | None:
@@ -72,8 +94,11 @@ def parse_event(payload: bytes | None, stream: str) -> dict:
     except UnicodeDecodeError:
         return invalid('invalid_utf8')
     try:
-        event = json.loads(text, object_pairs_hook=_object, parse_constant=_reject_constant,
-                           parse_float=_finite_float)
+        if stream == 'inventory':
+            event = json.loads(text, object_pairs_hook=_object, parse_constant=_reject_constant,
+                               parse_float=_finite_float)
+        else:
+            event = json.loads(text)
     except (ValueError, RecursionError):
         return invalid('invalid_json')
     if not isinstance(event, dict):
@@ -87,10 +112,17 @@ def parse_event(payload: bytes | None, stream: str) -> dict:
     allowed = CLICKSTREAM_TYPES if stream == 'clickstream' else INVENTORY_TYPES
     if event['event_type'] not in allowed:
         return invalid('invalid_event_type')
-    if not re.fullmatch(r'\d+\.\d+\.\d+', event['schema_version']):
+    if stream == 'inventory':
+        if not INVENTORY_VERSION.fullmatch(event['schema_version']):
+            return invalid('invalid_schema_version')
+        for field, pattern in INVENTORY_ID_PATTERNS.items():
+            if not pattern.fullmatch(event[field]):
+                return invalid('invalid_' + field)
+    elif not re.fullmatch(r'\d+\.\d+\.\d+', event['schema_version']):
         return invalid('invalid_schema_version')
     try:
-        timestamp = datetime.fromisoformat(event['event_time'].replace('Z', '+00:00'))
+        timestamp = (_inventory_timestamp(event['event_time']) if stream == 'inventory'
+                     else datetime.fromisoformat(event['event_time'].replace('Z', '+00:00')))
         if timestamp.tzinfo is None:
             return invalid('invalid_event_time')
         timestamp = timestamp.astimezone(timezone.utc)
@@ -98,7 +130,7 @@ def parse_event(payload: bytes | None, stream: str) -> dict:
         return invalid('invalid_event_time')
 
     result = {field: event[field] for field in required}
-    result.update(event_time=timestamp.strftime('%Y-%m-%dT%H:%M:%S.%f'),
+    result.update(event_time=timestamp.replace(tzinfo=None).isoformat(timespec='microseconds'),
                   event_date=timestamp.date().isoformat(), error_reason=None)
     if stream == 'clickstream':
         if event['platform'] not in {'web', 'ios', 'android'}:

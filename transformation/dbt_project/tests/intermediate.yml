@@ -150,6 +150,12 @@ models:
     columns:
       - name: qty_delta_hour
         tests: [not_null]
+      - name: qty_received_hour
+        description: "Sum of positive movements across all event types, including adjustments and transfers. Receipt-event-only volume is a different measure."
+        tests: [not_null, non_negative]
+      - name: movement_event_count
+        description: "Accepted canonical movement events within the natural product/store hour. An hour can contain events with zero net change."
+        tests: [not_null, non_negative]
       - name: is_estimated
         tests:
           - not_null

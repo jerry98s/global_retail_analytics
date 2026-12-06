@@ -513,6 +513,22 @@ function Invoke-LoadDuckdb {
 # this output is missing (e.g. skipped -Task spark).
 function Invoke-SparkIdentityLocal {
     Ensure-IcebergHostDir
+    if ($SparkMode -ne 'hourly') {
+        Invoke-ProjectPython -c @"
+from pathlib import Path
+import duckdb
+from orchestration.airflow.plugins.inventory_frontier import local_store, reconcile_from_live
+
+database = Path(r'$(Join-Path $DbtDir 'local_retail.duckdb')')
+read, write = local_store(Path(r'$(Join-Path $IcebergHostDir 'consumer_current')'))
+con = duckdb.connect(str(database), read_only=True) if database.is_file() else None
+try:
+    print(reconcile_from_live(con, 'duckdb', read, write))
+finally:
+    if con is not None:
+        con.close()
+"@
+    }
     $checkpointDir = Join-Path $RepoRoot '.local\graphframes-checkpoints'
     New-Item -ItemType Directory -Force -Path $checkpointDir | Out-Null
     # The job runs on the compose network, so Kafka is the internal listener,
@@ -610,10 +626,10 @@ try:
     print('WAP published:', result['published'])
     if ('control', 'inventory_publication') in tables:
         from orchestration.airflow.plugins.inventory_frontier import (
-            PUBLICATION_SQL, local_store, promote_frontier, published_inventory_run,
+            local_store, reconcile_from_live,
         )
         read, write = local_store(Path(r'$(Join-Path $IcebergHostDir 'consumer_current')'))
-        print(promote_frontier(published_inventory_run(con.execute(PUBLICATION_SQL).fetchall()), read, write))
+        print(reconcile_from_live(con, 'duckdb', read, write))
 finally:
     con.close()
 "@
@@ -817,7 +833,8 @@ try {
                 '/opt/streaming/flink_jobs/_config.py',
                 '/opt/streaming/flink_jobs/raw_bronze.py',
                 '/opt/streaming/flink_jobs/event_types.py',
-                '/opt/streaming/flink_jobs/lake_names.py'
+                '/opt/streaming/flink_jobs/lake_names.py',
+                '/opt/inventory-contract/event_contract.py'
             ) -join ','
             $submit = {
                 param([string]$entry, [string]$jobName, [string]$pyFiles)

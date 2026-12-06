@@ -80,7 +80,7 @@ jobs:
         # pyarrow: local-testing-version bridge tests import generate_pos_parquet
         # (module-level pyarrow import) during collection, even when deselected.
         # jinja2: test_replayable_bronze renders the cloud Flink step template.
-        run: pip install pytest==8.4.1 pyyaml==6.0.2 "duckdb>=1.5,<2.0" "pyarrow>=15,<23" "jinja2>=3.1,<4" && pytest tests/unit/ -v --tb=short -m unit
+        run: pip install pytest==8.4.1 pyyaml==6.0.2 "duckdb>=1.5,<2.0" "pyarrow>=15,<23" "jinja2>=3.1,<4" fastavro==1.12.2 && pytest tests/unit/ -v --tb=short -m unit
 
   dbt-duckdb:
     name: dbt identity chain on DuckDB (no cloud creds)

@@ -166,6 +166,7 @@ erDiagram
       varchar product_id PK
       int store_key PK,FK
       int qty_delta_hour
+      bigint movement_event_count
       int quantity_on_hand
       int quantity_available
       boolean is_estimated

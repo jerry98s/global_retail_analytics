@@ -120,11 +120,14 @@ def render_gold() -> None:
                 delta=f"{int(row['provisional_qty_delta']):+,} provisional",
             )
             c2.metric("Published on hand", f"{int(row['published_on_hand_qty']):,}")
-            c3.metric("As of", data.format_hour_key(row["as_of_hour_key"]))
+            c3.metric("Latest observation hour", data.format_hour_key(row["last_observation_hour_key"]))
             st.caption(
-                f"Published through {data.format_hour_key(row['published_hour_key'])}; "
-                f"{int(row['provisional_pairs']):,} product/store pairs include provisional hours."
+                f"Canonical cutoff (exclusive) {data.format_hour_key(row['canonical_cutoff_hour_exclusive'])} · "
+                f"Coverage {row['canonical_coverage_status']} · "
+                f"{int(row['provisional_pairs']):,} product/store positions are provisional."
             )
+            if pd.notna(row["canonical_published_at"]):
+                st.caption(f"Canonical publication {row['canonical_published_at']}")
 
         st.subheader("Inventory position")
         st.caption(
@@ -273,23 +276,22 @@ def render_local() -> None:
             st.dataframe(df.head(50), use_container_width=True)
 
     with tab_inventory:
-        df = _cached_local("inventory")
+        try:
+            df = _cached_local("inventory")
+        except Exception as exc:  # noqa: BLE001 - shown as an info banner
+            st.warning(f"Committed inventory snapshot unavailable. {exc}")
+            return
         if df.empty:
-            st.warning("No inventory snapshot Parquet yet. Run the inventory Flink job.")
+            st.info("The inventory table has no committed movement observations.")
         else:
             st.caption(data.INVENTORY_SNAPSHOT_HELP)
             display = data.enrich_inventory_snapshots(df)
-            summary = data.inventory_snapshot_summary(df)
             c1, c2, c3 = st.columns(3)
-            if "quantity_on_hand" in df:
-                c1.metric("Quantity on hand", f"{int(df['quantity_on_hand'].sum()):,}")
-            if "quantity_available" in df:
-                c2.metric("Quantity available", f"{int(df['quantity_available'].sum()):,}")
-            if not summary.empty:
-                c3.metric("Latest snapshot", summary["snapshot_at"].iloc[-1])
-            if not summary.empty:
-                st.subheader("Inventory over time")
-                st.line_chart(summary.set_index("snapshot_at")["quantity_on_hand"])
+            c1.metric("Net observed movement", f"{int(df['qty_delta_hour'].sum()):,}")
+            c2.metric("Positive movement units", f"{int(df['qty_received_hour'].sum()):,}")
+            c3.metric("Latest observation hour", display["snapshot_at"].max())
+            st.subheader("Net observed movement by hour")
+            st.bar_chart(display.groupby("snapshot_at")["qty_delta_hour"].sum())
             st.dataframe(display.head(50), use_container_width=True, hide_index=True)
 
 

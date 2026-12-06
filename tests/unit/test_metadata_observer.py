@@ -290,8 +290,10 @@ def test_daily_inventory_is_measured_by_its_run_not_by_event_time() -> None:
     targets = {
         f"{t.schema}.{t.table}": t for t in mo.freshness_targets(_REPO / "metadata" / "catalog")
     }
-    # Hourly Flink and the daily Spark run have separate targets.
-    assert targets["silver.inventory_hourly"].sla_minutes == 120
+    # A quiet speed layer has no event-age SLA. Its health is established
+    # from Flink checkpoints and Iceberg commits.
+    assert "silver.inventory_hourly" not in targets
+    assert "summary.inventory_daily_product_store" not in targets
     assert "silver.inventory_events" not in targets
     cutoff = targets["silver.inventory_cutoff"]
     assert (cutoff.basis, cutoff.cutoff_column, cutoff.sla_minutes) == (

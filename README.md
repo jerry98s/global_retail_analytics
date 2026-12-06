@@ -154,10 +154,13 @@ do not run it beside `hourly` or `inventory`. The Spark container reads Kafka
 at `kafka:29092` on the compose network. A lake that predates
 `silver.inventory_cutoff` needs one `all` or `inventory` Spark run before dbt.
 Each inventory run starts from the run the last finance publish made live
-(`.local/iceberg/consumer_current/inventory_frontier/published.json`, written
-by `-Task quality`). If the Spark log reports offsets that expired from Kafka
-before Bronze captured them, the cutoff holds until a run passes
-`-AcknowledgeKafkaLoss <partition>[,<partition>]` to accept the loss.
+(`.local/iceberg/consumer_current/inventory_frontier/published.json`). The stack
+reconciles the pointer against live Gold before Spark and after `-Task quality`
+publishes. If Kafka offsets expired before Bronze captured them, the cutoff
+holds until an operator accepts the loss with
+`-AcknowledgeKafkaLoss <partition>[,<partition>]`. Accepted gaps remain in
+the published frontier. See the [inventory runbook](docs/runbooks/inventory-publication.md)
+for recovery, serving freshness, and cloud validation.
 
 To send the fixed Customer 360 journeys instead of random load (an anonymous
 visit, a shared tablet, two accounts on one loyalty card, a consent opt-out, a

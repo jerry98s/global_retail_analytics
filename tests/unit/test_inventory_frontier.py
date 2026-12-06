@@ -10,8 +10,9 @@ import pytest
 from orchestration.airflow.plugins import inventory_frontier as plugin
 from orchestration.airflow.plugins.inventory_frontier import (
     local_store,
-    promote_frontier,
     published_inventory_run,
+    reconcile_frontier,
+    reconcile_from_live,
     s3_store,
 )
 from spark.identity_resolution import kafka_frontier
@@ -45,7 +46,7 @@ def test_promotes_only_the_published_run(tmp_path: Path) -> None:
     published = _candidate(tmp_path, "20261122T011500Z")
     _candidate(tmp_path, "20261122T013000Z")
     read, write = local_store(tmp_path)
-    assert "20261122T011500Z" in promote_frontier("20261122T011500Z", read, write)
+    assert "20261122T011500Z" in reconcile_frontier([("20261122T011500Z", 2026112200)], read, write)
     assert (tmp_path / "inventory_frontier" / "published.json").read_bytes() == published
     assert kafka_frontier.parse_frontier(published.decode("utf-8"))[1] == 2026112200
 
@@ -53,22 +54,26 @@ def test_promotes_only_the_published_run(tmp_path: Path) -> None:
 def test_repeating_the_promotion_is_a_no_op(tmp_path: Path) -> None:
     published = _candidate(tmp_path, "R1")
     read, write = local_store(tmp_path)
-    promote_frontier("R1", read, write)
-    promote_frontier("R1", read, write)
+    reconcile_frontier([("R1", 2026112200)], read, write)
+
+    def forbid_write(*_):
+        pytest.fail("An already promoted frontier must not be rewritten")
+
+    reconcile_frontier([("R1", 2026112200)], read, forbid_write)
     assert (tmp_path / "inventory_frontier" / "published.json").read_bytes() == published
     assert not list((tmp_path / "inventory_frontier").glob("*.tmp"))
 
 
 def test_no_published_run_writes_nothing(tmp_path: Path) -> None:
     read, write = local_store(tmp_path)
-    assert promote_frontier(None, read, write) == "no published inventory run"
+    assert reconcile_frontier([], read, write) == "no published inventory run"
     assert not (tmp_path / "inventory_frontier").exists()
 
 
 def test_missing_frontier_for_the_published_run_fails(tmp_path: Path) -> None:
     read, write = local_store(tmp_path)
     with pytest.raises(FileNotFoundError, match="R9"):
-        promote_frontier("R9", read, write)
+        reconcile_frontier([("R9", 2026112200)], read, write)
 
 
 def test_frontier_for_another_run_is_rejected(tmp_path: Path) -> None:
@@ -77,7 +82,7 @@ def test_frontier_for_another_run_is_rejected(tmp_path: Path) -> None:
     path.write_text(json.dumps({"inventory_run_id": "R2"}), encoding="utf-8")
     read, write = local_store(tmp_path)
     with pytest.raises(ValueError, match="R1"):
-        promote_frontier("R1", read, write)
+        reconcile_frontier([("R1", 2026112200)], read, write)
 
 
 class _NoSuchKey(Exception):
@@ -110,10 +115,10 @@ class _FakeS3:
 
 def test_s3_store_keys_sit_under_the_consumer_root() -> None:
     client = _FakeS3()
-    body = json.dumps({"inventory_run_id": "R1"}).encode("utf-8")
+    body = json.dumps({"inventory_run_id": "R1", "closed_hour_exclusive": None, "end_offsets": {}}).encode("utf-8")
     client.objects[("silver", "iceberg/consumer_current/inventory_frontier/run=R1.json")] = body
     read, write = s3_store("s3://silver/iceberg/consumer_current", client)
-    promote_frontier("R1", read, write)
+    reconcile_frontier([("R1", None)], read, write)
     assert client.objects[("silver", "iceberg/consumer_current/inventory_frontier/published.json")] == body
     assert read("inventory_frontier/run=R2.json") is None
 
@@ -121,3 +126,37 @@ def test_s3_store_keys_sit_under_the_consumer_root() -> None:
 def test_s3_store_rejects_a_local_root() -> None:
     with pytest.raises(ValueError, match="S3"):
         s3_store("/tmp/iceberg/consumer_current", _FakeS3())
+
+
+def test_recover_live_commit_after_pointer_write_interrupted(tmp_path: Path) -> None:
+    import duckdb
+
+    r1 = _candidate(tmp_path, "R1", 2026112100)
+    r2 = _candidate(tmp_path, "R2", 2026112200)
+    _candidate(tmp_path, "R3", 2026112300)
+    read, write = local_store(tmp_path)
+    pointer = "inventory_frontier/published.json"
+    with duckdb.connect() as con:
+        assert reconcile_from_live(con, "duckdb", read, write) == "no published inventory run"
+        assert read(pointer) is None
+        con.execute("CREATE SCHEMA control")
+        con.execute("CREATE TABLE control.inventory_publication AS SELECT 'R1' AS inventory_run_id, 2026112100::bigint AS closed_hour_exclusive")
+        reconcile_from_live(con, "duckdb", read, write)
+        con.execute("UPDATE control.inventory_publication SET inventory_run_id = 'R2', closed_hour_exclusive = 2026112200")
+
+        def failed_write(*_):
+            raise OSError("interrupted after commit")
+
+        with pytest.raises(OSError, match="interrupted"):
+            reconcile_from_live(con, "duckdb", read, failed_write)
+        assert read(pointer) == r1
+        reconcile_from_live(con, "duckdb", read, write)
+        assert read(pointer) == r2
+
+        con.execute("UPDATE control.inventory_publication SET closed_hour_exclusive = 2026112100")
+        with pytest.raises(ValueError, match="live inventory cutoff"):
+            reconcile_from_live(con, "duckdb", read, write)
+        assert read(pointer) == r2
+
+    with pytest.raises(ValueError, match="without matching live control"):
+        reconcile_from_live(None, "duckdb", read, write)
