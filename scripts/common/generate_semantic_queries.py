@@ -31,14 +31,14 @@ DEFAULT_OUTPUT = REPO_ROOT / "dashboard" / "semantic_queries.py"
 # column names the dashboard reads back.
 DASHBOARD_QUERIES: dict[str, dict[str, Any]] = {
     "sales_by_day": {
-        "metrics": ["net_revenue", "units_sold", "transaction_count"],
+        "metrics": ["net_revenue", "net_sales_after_returns", "units_sold", "transaction_count"],
         "group_by": ["metric_time__day"],
         "order_by": ["metric_time__day"],
     },
     "sales_by_store": {
-        "metrics": ["net_revenue"],
+        "metrics": ["net_sales_after_returns"],
         "group_by": ["store__store_name"],
-        "order_by": ["-net_revenue"],
+        "order_by": ["-net_sales_after_returns"],
         "limit": 20,
     },
     "inventory_by_day": {

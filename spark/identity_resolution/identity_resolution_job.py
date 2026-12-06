@@ -27,8 +27,8 @@ Modes: `hourly` (clickstream and identity),
 (both; local stack only). Airflow submits hourly and inventory through
 `orchestration/airflow/plugins/spark_steps.py` and never submits `all`.
 
-Cloud (EMR, on `main`) — hourly from the marketing DAG or
-``deploy_platform.ps1 -Action spark``, inventory from the warehouse DAG:
+Cloud (EMR, on `main`) — hourly from the marketing DAG, inventory from the
+warehouse DAG:
 
     spark-submit \
       --packages org.apache.iceberg:iceberg-spark-runtime-3.4_2.12:1.4.3,graphframes:graphframes:0.8.3-spark3.4-s_2.12,org.apache.spark:spark-sql-kafka-0-10_2.12:3.4.1 \
@@ -68,13 +68,16 @@ try:
         write_inventory_coverage,
     )
     from .pos_loyalty import (
+        delivery_sources,
         local_partition_dates,
         local_path,
         parse_manifest,
         partition_dates_from_names,
         pos_data_path_beside,
+        pos_roots_beside,
         require_committed_coverage,
         resolve_files,
+        validate_delivery,
     )
 except ImportError:
     from canonical_events import log_stage, promote_events
@@ -87,13 +90,16 @@ except ImportError:
         write_inventory_coverage,
     )
     from pos_loyalty import (
+        delivery_sources,
         local_partition_dates,
         local_path,
         parse_manifest,
         partition_dates_from_names,
         pos_data_path_beside,
+        pos_roots_beside,
         require_committed_coverage,
         resolve_files,
+        validate_delivery,
     )
 
 try:  # package import in tests; script import under spark-submit
@@ -529,6 +535,7 @@ def pin_loyalty(spark: SparkSession, loyalty_path: str) -> list[str]:
     pos_path = pos_data_path_beside(loyalty_path)
     if pos_path:
         require_committed_coverage(_partition_dates(spark, pos_path), manifest)
+        validate_delivery(manifest, delivery_sources(*pos_roots_beside(loyalty_path)))
     elif manifest is None:
         raise ValueError(f"loyalty extract has no committed manifest: {loyalty_path}")
     if manifest is None:

@@ -2,11 +2,18 @@ version: 2
 
 metrics:
   - name: net_revenue
-    label: Net revenue
-    description: Net revenue, voided lines excluded.
+    label: Net revenue before returns
+    description: Net revenue after discounts and before refunds, excluding voided lines.
     type: simple
     type_params:
       measure: net_revenue
+
+  - name: net_sales_after_returns
+    label: Net sales after returns
+    description: Net revenue less recognized refunds on the refund processing date and store.
+    type: simple
+    type_params:
+      measure: net_sales_after_returns
 
   - name: gross_revenue
     label: Gross revenue

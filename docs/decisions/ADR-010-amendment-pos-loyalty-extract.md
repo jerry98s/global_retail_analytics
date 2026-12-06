@@ -37,11 +37,25 @@ leaves the previous manifest in place. An empty POS file is still committed,
 so a correction that removes a card drops it. A one-day run does not drop
 the other committed dates.
 
-The hourly identity job reads that manifest (`--pos-loyalty-path` is the
-extract root) and does not read POS line items. It pins the manifest file
-list before it writes anything. A POS date the manifest does not cover fails
-the run, so the previous identity tables stay. dbt still reads
-`bronze.pos_transactions` for monetary metrics.
+The manifest also records the sale and return file sets. Local publication
+records content hashes. Cloud publication records S3 object version IDs and
+ETags. The daily generator records the sales snapshot before generating
+returns, and the delivery commit checks it again. Restatements publish the
+operator's delivered sales and returns together. A delivered zero-row
+Parquet file is valid, including on a day without any refunds.
+
+The hourly identity job validates the delivery and pins its immutable
+loyalty files before writing. A new date or a same-date replacement whose
+versions differ from the manifest blocks the job. DuckDB validates before
+and after its transactional load. The cloud DAGs check the delivery before
+reading POS and again before their Gold publish. The warehouse registers
+both Spectrum partitions before committing the new manifest.
+
+Spectrum still reads the current objects in the registered partitions.
+If a delivery changes during a cloud run, rerun from the input check after
+the new manifest commits. Each manifest revision is retained under its run
+prefix. A replay of an older cloud delivery requires restoring its
+recorded object versions as a new delivery.
 
 The bytes logged for the identity stage are the sizes of the pinned files,
 so an S3 input is counted.
@@ -50,10 +64,11 @@ so an S3 input is counted.
 
 - The hourly job's schema dependency on POS is the loyalty-id column of the
   extract, not the POS line-item schema.
-- A restatement must commit the extract for the delivered dates before the
-  next identity job. The warehouse DAG does this after generating POS, and
-  uploads the manifest last. Local `-Task pos-parquet` does it, including
-  when the generators are skipped.
+- The first validated publication rebuilds the loyalty extract for existing
+  sales partitions, including historical partitions from before this
+  manifest format. Later publications update the requested dates and reject
+  changes outside that range. To republish a corrected local delivery, run
+  `-Task pos-parquet` with its restatement dates before Spark and dbt.
 - Successful run directories are left in place. A reader that already pinned
   a manifest can finish against those files. A failed run's directory is
   removed.

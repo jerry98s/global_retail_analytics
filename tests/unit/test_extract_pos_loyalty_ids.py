@@ -18,12 +18,15 @@ from ingestion.batch.extract_pos_loyalty_ids import (
 )
 from spark.identity_resolution.graph_logic import resolve_identity_graph
 from spark.identity_resolution.pos_loyalty import (
+    delivery_sources,
     local_partition_dates,
     local_path,
     parse_manifest,
     pos_data_path_beside,
     require_committed_coverage,
     resolve_files,
+    source_digest,
+    validate_delivery,
 )
 
 pytestmark = pytest.mark.unit
@@ -155,6 +158,7 @@ class _Body:
 class _FakeS3:
     def __init__(self) -> None:
         self.objects: dict[tuple[str, str], bytes] = {}
+        self.versions: dict[tuple[str, str], str] = {}
 
     def get_paginator(self, name: str):
         assert name == "list_objects_v2"
@@ -173,6 +177,10 @@ class _FakeS3:
 
     def get_object(self, Bucket: str, Key: str):
         return {"Body": _Body(self.objects[(Bucket, Key)])}
+
+    def head_object(self, Bucket: str, Key: str):
+        location = (Bucket, Key)
+        return {"VersionId": self.versions.get(location, "1"), "ETag": "same"}
 
     def put_object(self, Bucket: str, Key: str, Body: bytes) -> None:
         self.objects[(Bucket, Key)] = Body
@@ -294,3 +302,47 @@ def test_identity_job_pins_the_manifest_before_it_writes() -> None:
     assert main.index("pin_loyalty(") < main.index("promote_events(")
     assert "require_committed_coverage" in src
     assert "getFileStatus" in src
+
+def test_local_delivery_rejects_a_same_date_replacement(tmp_path: Path) -> None:
+    sales, returns, loyalty = (tmp_path / n for n in ("sales", "returns", "loyalty"))
+    day = "2026-11-25"
+    _pos_file(sales, day, [{"loyalty_id": "L1"}])
+    with pytest.raises(FileNotFoundError, match="returns delivery missing"):
+        extract_local(sales, [day], loyalty, returns_dir=returns)
+    assert not (loyalty / "manifest").exists()
+    partition = returns / "data" / f"dt={day}"
+    partition.mkdir(parents=True)
+    pq.write_table(pa.table({"return_id": pa.array([], type=pa.string())}), partition / "returns.parquet")
+    first = extract_local(sales, [day], loyalty, returns_dir=returns)
+    assert validate_delivery(first, delivery_sources(str(sales), str(returns))) == first["run_id"]
+    _pos_file(sales, day, [{"loyalty_id": "L2"}])
+    with pytest.raises(ValueError, match="sales changed since delivery"):
+        validate_delivery(first, delivery_sources(str(sales), str(returns)))
+    second = extract_local(sales, [day], loyalty, returns_dir=returns)
+    assert _ids(_file_for(loyalty, day)) == ["L2"]
+    assert _ids(loyalty / first["files"][0]["relative_path"]) == ["L1"]
+    assert _manifest(loyalty) == second
+
+
+def test_s3_delivery_binds_the_versions_used_for_returns() -> None:
+    client = _FakeS3()
+    sales, returns, loyalty = "s3://bronze/sales", "s3://bronze/returns", "s3://bronze/loyalty"
+    day = "2026-11-25"
+    sale_key = ("bronze", f"sales/data/dt={day}/part.parquet")
+    refund_key = ("bronze", f"returns/data/dt={day}/part.parquet")
+    client.objects[sale_key] = _parquet_bytes([{"loyalty_id": "L1"}])
+    client.objects[refund_key] = b"return-delivery"
+    observed = delivery_sources(sales, returns, client)
+    digest = source_digest(observed["sales"])
+    manifest = extract_s3(sales, loyalty, [day], client, returns_s3=returns, expected_sales_digest=digest)
+    assert validate_delivery(manifest, observed) == manifest["run_id"]
+    client.versions[sale_key] = "2"  # Same ETag and key, different object version.
+    with pytest.raises(ValueError, match="sales changed since returns generation"):
+        extract_s3(sales, loyalty, [day], client, returns_s3=returns, expected_sales_digest=digest)
+    assert json.loads(client.objects[("bronze", "loyalty/manifest")]) == manifest
+    with pytest.raises(ValueError, match="sales changed since delivery"):
+        validate_delivery(manifest, delivery_sources(sales, returns, client))
+    client.versions[sale_key] = "1"
+    client.versions[refund_key] = "2"
+    with pytest.raises(ValueError, match="returns changed since delivery"):
+        validate_delivery(manifest, delivery_sources(sales, returns, client))

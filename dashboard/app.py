@@ -83,16 +83,17 @@ def render_redshift() -> None:
         elif by_day.empty:
             st.warning("No sales rows yet.")
         else:
-            c1, c2, c3 = st.columns(3)
-            c1.metric("Net revenue", f"${by_day['net_revenue'].sum():,.0f}")
-            c2.metric("Units sold", f"{int(by_day['units_sold'].sum()):,}")
-            c3.metric("Transactions", f"{int(by_day['transaction_count'].sum()):,}")
-            st.line_chart(by_day.set_index("metric_time__day")["net_revenue"])
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Net revenue before returns", f"${by_day['net_revenue'].sum():,.0f}")
+            c2.metric("Net sales after returns", f"${by_day['net_sales_after_returns'].sum():,.0f}")
+            c3.metric("Units sold", f"{int(by_day['units_sold'].sum()):,}")
+            c4.metric("Transactions", f"{int(by_day['transaction_count'].sum()):,}")
+            st.line_chart(by_day.set_index("metric_time__day")["net_sales_after_returns"])
 
         by_store, err = _safe_semantic("sales_by_store")
         if not err and not by_store.empty:
-            st.subheader("Top stores by net revenue")
-            st.bar_chart(by_store.set_index("store__store_name")["net_revenue"])
+            st.subheader("Top stores by net sales after returns")
+            st.bar_chart(by_store.set_index("store__store_name")["net_sales_after_returns"])
 
     with tab_inventory:
         st.subheader("Live stock")

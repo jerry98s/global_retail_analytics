@@ -59,7 +59,7 @@ download \
 sudo chown -R hadoop:hadoop "${FLINK_LIB}"
 
 # Python deps used by the PyFlink jobs themselves.
-sudo python3 -m pip install --no-cache-dir pyyaml structlog
+sudo python3 -m pip install --no-cache-dir pyyaml structlog boto3
 
 # Optional: pull repo-level config so jobs can read /opt/flink-config/*.yaml
 if [[ -n "${ARTIFACTS_BUCKET}" ]]; then

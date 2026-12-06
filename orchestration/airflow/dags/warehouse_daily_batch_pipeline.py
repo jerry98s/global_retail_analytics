@@ -135,6 +135,7 @@ from row_count_reconciliation import (
     reconcile_gold_row_counts_task,
     save_row_count_baseline_task,
 )
+from pos_delivery import pos_delivery_check
 from wap_publish import (
     FINANCE_SUMMARY_TABLES,
     clone_finance_summary_task,
@@ -246,6 +247,9 @@ with DAG(
     on_failure_callback = on_dag_failure,
 ) as dag:
 
+    pin_pos_delivery = pos_delivery_check("pin_pos_delivery")
+    verify_pos_delivery = pos_delivery_check("verify_pos_delivery", after_read=True)
+
     metadata_start = PythonOperator(
         task_id="metadata_start",
         python_callable=on_dag_start,
@@ -272,49 +276,30 @@ with DAG(
         """,
     )
 
-    # Distinct loyalty ids for the run dates. Files go up first; the manifest
-    # is copied last, and only after every date succeeded. A missing POS
-    # partition fails here and leaves the previous manifest in place.
+    # Commit the loyalty list and both source versions after sales and returns land.
     extract_pos_loyalty_ids = BashOperator(
-        task_id      = "extract_pos_loyalty_ids",
-        bash_command = """
+        task_id="extract_pos_loyalty_ids",
+        bash_command="""
             set -e
             WORK="$(mktemp -d /tmp/pos_loyalty.XXXXXX)"
             trap 'rm -rf "$WORK"' EXIT
-            aws s3 sync --only-show-errors s3://{{ var.value.artifacts_bucket }}/ingestion "$WORK/ingestion"
-            mkdir -p "$WORK/spark/identity_resolution" "$WORK/loyalty"
+            aws s3 sync --only-show-errors "s3://{{ var.value.artifacts_bucket }}/ingestion" "$WORK/ingestion"
+            mkdir -p "$WORK/spark/identity_resolution"
             : > "$WORK/spark/__init__.py"
             : > "$WORK/spark/identity_resolution/__init__.py"
             aws s3 cp --only-show-errors \
                 "s3://{{ var.value.artifacts_bucket }}/spark/identity_resolution/pos_loyalty.py" \
                 "$WORK/spark/identity_resolution/pos_loyalty.py"
             cd "$WORK"
-            {% for dt in pos_partition_dates(params, ds) %}
-            aws s3 sync --only-show-errors \
-                "{{ var.value.pos_bronze_s3_path }}data/dt={{ dt }}/" "$WORK/pos/data/dt={{ dt }}/"
-            {% endfor %}
-            if aws s3 ls "{{ var.value.pos_loyalty_ids_s3_path }}manifest" >/dev/null 2>&1; then
-                aws s3 cp --only-show-errors \
-                    "{{ var.value.pos_loyalty_ids_s3_path }}manifest" "$WORK/loyalty/manifest"
-            fi
             python -m ingestion.batch.extract_pos_loyalty_ids \
-                --pos-dir "$WORK/pos" \
-                --output-dir "$WORK/loyalty" \
-                --dates "{{ pos_partition_dates(params, ds) | join(',') }}"
-            aws s3 sync --only-show-errors \
-                "$WORK/loyalty/" "{{ var.value.pos_loyalty_ids_s3_path }}" \
-                --exclude "manifest"
-            aws s3 cp --only-show-errors \
-                "$WORK/loyalty/manifest" "{{ var.value.pos_loyalty_ids_s3_path }}manifest"
+                --pos-s3 "{{ var.value.pos_bronze_s3_path }}" \
+                --returns-s3 "{{ var.value.pos_returns_bronze_s3_path }}" \
+                --output-s3 "{{ var.value.pos_loyalty_ids_s3_path }}" \
+                --dates "{{ pos_partition_dates(params, ds) | join(',') }}"{% if not pos_is_restatement(params) %} \
+                --expected-sales-digest "{{ ti.xcom_pull(task_ids='generate_pos_returns_parquet') }}"{% endif %}
         """,
     )
 
-    # Returns are derived from the POS sales in the generator's lookback, so
-    # those dt= partitions are copied down, the generator runs on local files,
-    # and its one file for ds is uploaded. An empty day uploads a zero-row
-    # file, which fact_returns reads as a day without returns. A restatement
-    # clears its days from pending fact_returns, so it first checks that every
-    # requested day has a delivered file: a missing one fails here.
     generate_pos_returns_parquet = BashOperator(
         task_id      = "generate_pos_returns_parquet",
         bash_command = """
@@ -331,6 +316,11 @@ with DAG(
             trap 'rm -rf "$WORK"' EXIT
             aws s3 sync --only-show-errors s3://{{ var.value.artifacts_bucket }}/ingestion "$WORK/ingestion"
             cd "$WORK"
+            aws s3 cp --only-show-errors \
+                "s3://{{ var.value.artifacts_bucket }}/spark/identity_resolution/pos_loyalty.py" \
+                "$WORK/pos_loyalty.py"
+            SALES_DIGEST="$(python "$WORK/pos_loyalty.py" \
+                --sales "{{ var.value.pos_bronze_s3_path }}" --print-sales-digest)"
             LOOKBACK="$(python -c 'from ingestion.batch.generate_pos_returns_parquet import LOOKBACK_DAYS; print(LOOKBACK_DAYS)')"
             case "$LOOKBACK" in
                 ''|*[!0-9]*) echo "Invalid returns lookback: '$LOOKBACK'" >&2; exit 1 ;;
@@ -352,6 +342,7 @@ with DAG(
             aws s3 cp --only-show-errors \
                 "$WORK/returns/data/dt={{ ds }}/part-00000.parquet" \
                 "{{ var.value.pos_returns_bronze_s3_path }}data/dt={{ ds }}/part-00000.parquet"
+            echo "$SALES_DIGEST"
         """,
     )
 
@@ -554,15 +545,17 @@ with DAG(
     (
         metadata_start
         >> generate_pos_parquet
-        >> extract_pos_loyalty_ids
         >> generate_pos_returns_parquet
         >> register_pos_partition
         >> register_pos_returns_partition
+        >> extract_pos_loyalty_ids
+        >> pin_pos_delivery
         >> dbt_staging
         >> wap_clone
         >> dbt_marts
         >> dbt_tests
         >> row_count_reconcile
+        >> verify_pos_delivery
         >> wap_publish
         >> [save_baseline, promote_frontier, dbt_serving, redshift_analyze, cost_check]
         >> gold_publish_outcome

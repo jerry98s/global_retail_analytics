@@ -32,7 +32,15 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from spark.identity_resolution.pos_loyalty import merge_manifest, parse_manifest
+from spark.identity_resolution.pos_loyalty import (
+    delivery_sources,
+    merge_manifest,
+    parse_manifest,
+    parse_s3_uri,
+    source_dates,
+    source_digest,
+    validate_delivery,
+)
 
 _ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MANIFEST_NAME = "manifest"
@@ -98,11 +106,46 @@ def _commit_local_manifest(root: Path, run_dir: Path, payload: dict) -> None:
     os.replace(temporary, root / MANIFEST_NAME)
 
 
-def extract_local(pos_dir: str | Path, dates: list[str], output_dir: str | Path) -> dict:
+def _publication_dates(
+    dates: list[str], previous: dict | None, sources: dict[str, dict[str, str]],
+) -> list[str]:
+    """Bootstrap older sales once, then publish changes only for requested dates."""
+    sales = source_dates(sources["sales"])
+    for kind, delivered in (("sales", sales), ("returns", source_dates(sources["returns"]))):
+        missing = sorted(set(dates) - delivered)
+        if missing:
+            raise FileNotFoundError(f"POS {kind} delivery missing for {', '.join(missing)}")
+    if previous is None or "sources" not in previous:
+        return sorted(sales)
+    for kind, current in sources.items():
+        recorded = previous["sources"][kind]
+        changed = {path for path in recorded.keys() | current.keys() if recorded.get(path) != current.get(path)}
+        other_days = source_dates(changed) - set(dates)
+        if other_days:
+            raise ValueError(f"POS {kind} changed outside this delivery: {', '.join(sorted(other_days))}")
+    return dates
+
+
+def extract_local(
+    pos_dir: str | Path, dates: list[str], output_dir: str | Path, *,
+    returns_dir: str | Path | None = None,
+    expected_sales_digest: str | None = None,
+) -> dict:
     """Extract ``dates`` and commit the manifest. Returns the committed manifest."""
     source = Path(pos_dir)
     root = Path(output_dir)
     root.mkdir(parents=True, exist_ok=True)
+    previous = _read_local_manifest(root)
+    sources = None
+    if returns_dir is not None:
+        sources = delivery_sources(str(source), str(returns_dir))
+        if expected_sales_digest is not None and source_digest(sources["sales"]) != expected_sales_digest:
+            raise ValueError("POS sales changed since returns generation")
+        dates = _publication_dates(dates, previous, sources)
+        if previous and "sources" not in previous:
+            previous = None
+    elif previous and "sources" in previous:
+        raise ValueError("Pass --returns-dir to update a validated POS delivery")
     run_id = new_run_id()
     run_dir = root / f"run={run_id}"
     created = False
@@ -116,25 +159,17 @@ def extract_local(pos_dir: str | Path, dates: list[str], output_dir: str | Path)
             part_dir.mkdir()
             pq.write_table(table, part_dir / "part-00000.parquet", compression="snappy")
             updates.append((txn_date, f"run={run_id}/dt={txn_date}/part-00000.parquet"))
-        payload = merge_manifest(_read_local_manifest(root), updates, run_id)
+        payload = merge_manifest(previous, updates, run_id)
+        if sources is not None:
+            payload["sources"] = sources
+            validate_delivery(payload, delivery_sources(str(source), str(returns_dir)))
+            (run_dir / MANIFEST_NAME).write_text(json.dumps(payload), encoding="utf-8")
         _commit_local_manifest(root, run_dir, payload)
     except Exception:
         if created:
             shutil.rmtree(run_dir, ignore_errors=True)
         raise
     return payload
-
-
-def parse_s3_uri(uri: str) -> tuple[str, str]:
-    from urllib.parse import urlparse
-
-    parsed = urlparse(uri)
-    if parsed.scheme != "s3" or not parsed.netloc:
-        raise ValueError(f"Expected s3://bucket/prefix URI, got: {uri}")
-    prefix = parsed.path.lstrip("/")
-    if prefix and not prefix.endswith("/"):
-        prefix += "/"
-    return parsed.netloc, prefix
 
 
 def _s3_parquet_keys(client, bucket: str, prefix: str) -> list[str]:
@@ -185,7 +220,10 @@ def _put_parquet(client, bucket: str, key: str, table: pa.Table) -> None:
     client.put_object(Bucket=bucket, Key=key, Body=buffer.getvalue())
 
 
-def extract_s3(pos_s3: str, output_s3: str, dates: list[str], client=None) -> dict:
+def extract_s3(
+    pos_s3: str, output_s3: str, dates: list[str], client=None, *, returns_s3: str | None = None,
+    expected_sales_digest: str | None = None,
+) -> dict:
     """Extract ``dates`` and commit the manifest. Returns the committed manifest.
 
     New objects are removed if a later date fails, and the previous manifest
@@ -197,8 +235,21 @@ def extract_s3(pos_s3: str, output_s3: str, dates: list[str], client=None) -> di
         client = boto3.client("s3")
     source_bucket, source_prefix = parse_s3_uri(pos_s3)
     target_bucket, target_prefix = parse_s3_uri(output_s3)
+    manifest_key = f"{target_prefix}{MANIFEST_NAME}"
+    previous = _read_s3_manifest(client, target_bucket, manifest_key)
+    sources = None
+    if returns_s3 is not None:
+        sources = delivery_sources(pos_s3, returns_s3, client)
+        if expected_sales_digest is not None and source_digest(sources["sales"]) != expected_sales_digest:
+            raise ValueError("POS sales changed since returns generation")
+        dates = _publication_dates(dates, previous, sources)
+        if previous and "sources" not in previous:
+            previous = None
+    elif previous and "sources" in previous:
+        raise ValueError("Pass --returns-s3 to update a validated POS delivery")
     run_id = new_run_id()
     uploaded: list[str] = []
+    committing = False
     try:
         updates: list[tuple[str, str]] = []
         for txn_date in dates:
@@ -210,19 +261,21 @@ def extract_s3(pos_s3: str, output_s3: str, dates: list[str], client=None) -> di
             _put_parquet(client, target_bucket, key, table)
             uploaded.append(key)
             updates.append((txn_date, relative))
-        payload = merge_manifest(
-            _read_s3_manifest(client, target_bucket, f"{target_prefix}{MANIFEST_NAME}"),
-            updates,
-            run_id,
-        )
-        client.put_object(
-            Bucket=target_bucket,
-            Key=f"{target_prefix}{MANIFEST_NAME}",
-            Body=json.dumps(payload).encode("utf-8"),
-        )
+        payload = merge_manifest(previous, updates, run_id)
+        if sources is not None:
+            payload["sources"] = sources
+            validate_delivery(payload, delivery_sources(pos_s3, str(returns_s3), client))
+            client.put_object(
+                Bucket=target_bucket, Key=f"{target_prefix}run={run_id}/{MANIFEST_NAME}",
+                Body=json.dumps(payload).encode("utf-8"),
+            )
+        # If the final request times out, it may have committed. Retain its immutable files.
+        committing = True
+        client.put_object(Bucket=target_bucket, Key=manifest_key, Body=json.dumps(payload).encode("utf-8"))
     except Exception:
-        for key in uploaded:
-            client.delete_object(Bucket=target_bucket, Key=key)
+        if not committing:
+            for key in uploaded:
+                client.delete_object(Bucket=target_bucket, Key=key)
         raise
     return payload
 
@@ -236,6 +289,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", help="Local directory for the loyalty extract.")
     parser.add_argument("--pos-s3", help="S3 prefix of the POS bronze partitions.")
     parser.add_argument("--output-s3", help="S3 prefix for the loyalty extract.")
+    parser.add_argument("--returns-dir", help="Local returns root for a validated delivery.")
+    parser.add_argument("--returns-s3", help="S3 returns root for a validated delivery.")
+    parser.add_argument("--expected-sales-digest", help="S3 sales snapshot used to generate returns.")
     return parser.parse_args(argv)
 
 
@@ -250,11 +306,17 @@ def main(argv: list[str] | None = None) -> None:
     if args.pos_dir:
         if not args.output_dir:
             raise SystemExit("--pos-dir writes with --output-dir.")
-        committed = extract_local(args.pos_dir, dates, args.output_dir)
+        committed = extract_local(
+            args.pos_dir, dates, args.output_dir, returns_dir=args.returns_dir,
+            expected_sales_digest=args.expected_sales_digest,
+        )
     else:
         if not args.output_s3:
             raise SystemExit("--pos-s3 writes with --output-s3.")
-        committed = extract_s3(args.pos_s3, args.output_s3, dates)
+        committed = extract_s3(
+            args.pos_s3, args.output_s3, dates, returns_s3=args.returns_s3,
+            expected_sales_digest=args.expected_sales_digest,
+        )
     print(
         f"committed loyalty extract {committed['run_id']} "
         f"dates={','.join(committed['dates'])}"

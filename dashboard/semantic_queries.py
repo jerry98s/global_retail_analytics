@@ -13,12 +13,14 @@ QUERIES: dict[str, dict[str, str]] = {
 SELECT
   metric_time__day
   , SUM(__net_revenue) AS net_revenue
+  , SUM(__net_sales_after_returns) AS net_sales_after_returns
   , SUM(__units_sold) AS units_sold
   , SUM(__transaction_count) AS transaction_count
 FROM (
   SELECT
     DATE_TRUNC('day', cast(substring(cast(date_key as varchar), 1, 4) || '-' || substring(cast(date_key as varchar), 5, 2) || '-' || substring(cast(date_key as varchar), 7, 2) as date)) AS metric_time__day
     , net_revenue AS __net_revenue
+    , net_sales_after_returns AS __net_sales_after_returns
     , units_sold AS __units_sold
     , transaction_count AS __transaction_count
   FROM "summary"."sales_daily_store" sales_daily_store_src_10000
@@ -30,7 +32,7 @@ ORDER BY metric_time__day
         'sales_by_store': """
 SELECT
   store_src_10000.store_name AS store__store_name
-  , SUM(sales_daily_store_src_10000.net_revenue) AS net_revenue
+  , SUM(sales_daily_store_src_10000.net_sales_after_returns) AS net_sales_after_returns
 FROM "summary"."sales_daily_store" sales_daily_store_src_10000
 LEFT OUTER JOIN
   "finance"."dim_store" store_src_10000
@@ -38,7 +40,7 @@ ON
   sales_daily_store_src_10000.store_key = store_src_10000.store_key
 GROUP BY
   store_src_10000.store_name
-ORDER BY net_revenue DESC
+ORDER BY net_sales_after_returns DESC
 LIMIT 20
 """,
         'inventory_by_day': """
@@ -208,12 +210,14 @@ ORDER BY session_count DESC
 SELECT
   metric_time__day
   , SUM(__net_revenue) AS net_revenue
+  , SUM(__net_sales_after_returns) AS net_sales_after_returns
   , SUM(__units_sold) AS units_sold
   , SUM(__transaction_count) AS transaction_count
 FROM (
   SELECT
     DATE_TRUNC('day', cast(substring(cast(date_key as varchar), 1, 4) || '-' || substring(cast(date_key as varchar), 5, 2) || '-' || substring(cast(date_key as varchar), 7, 2) as date)) AS metric_time__day
     , net_revenue AS __net_revenue
+    , net_sales_after_returns AS __net_sales_after_returns
     , units_sold AS __units_sold
     , transaction_count AS __transaction_count
   FROM "summary"."sales_daily_store" sales_daily_store_src_10000
@@ -225,7 +229,7 @@ ORDER BY metric_time__day
         'sales_by_store': """
 SELECT
   store_src_10000.store_name AS store__store_name
-  , SUM(sales_daily_store_src_10000.net_revenue) AS net_revenue
+  , SUM(sales_daily_store_src_10000.net_sales_after_returns) AS net_sales_after_returns
 FROM "summary"."sales_daily_store" sales_daily_store_src_10000
 LEFT OUTER JOIN
   "finance"."dim_store" store_src_10000
@@ -233,7 +237,7 @@ ON
   sales_daily_store_src_10000.store_key = store_src_10000.store_key
 GROUP BY
   store_src_10000.store_name
-ORDER BY net_revenue DESC
+ORDER BY net_sales_after_returns DESC
 LIMIT 20
 """,
         'inventory_by_day': """

@@ -71,6 +71,7 @@ from spark_steps import (
     wait_spark_idle_task,
 )
 from spark_steps import POOL as SPARK_POOL
+from pos_delivery import pos_delivery_check
 from wap_publish import MARKETING_TABLES, clone_marketing_task, publish_marketing_task
 
 # WAP: owned staging + intermediate write in place; marketing/summary mart
@@ -117,6 +118,9 @@ with DAG(
     on_success_callback = on_dag_success,
     on_failure_callback = on_dag_failure,
 ) as dag:
+
+    pin_pos_delivery = pos_delivery_check("pin_pos_delivery")
+    verify_pos_delivery = pos_delivery_check("verify_pos_delivery", after_read=True)
 
     metadata_start = PythonOperator(
         task_id="metadata_start",
@@ -207,6 +211,7 @@ with DAG(
 
     (
         metadata_start
+        >> pin_pos_delivery
         >> wait_spark_idle
         >> spark_identity
         >> wait_spark_identity
@@ -214,6 +219,7 @@ with DAG(
         >> dbt_run_pending
         >> dbt_test_pending
         >> row_count_reconcile
+        >> verify_pos_delivery
         >> wap_publish
         >> [save_baseline, dbt_serving]
     )
