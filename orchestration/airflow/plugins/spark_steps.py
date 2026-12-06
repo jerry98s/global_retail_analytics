@@ -46,7 +46,7 @@ INVENTORY_OUTCOME_TASK_ID = "inventory_spark_outcome"
 # What the finance DAG leaves out when the inventory step did not finish:
 # inventory staging and intermediates, the inventory marts and their
 # descendants and tests, and the Silver run-id check. POS staging still runs.
-# Pending inventory copies are live clones, so the publish keeps them unchanged.
+# WAP also omits inventory tables and keeps their prior publication evidence.
 INVENTORY_HOLD_EXCLUDE = (
     "stg_inventory_events int_inventory_cutoff int_inventory_hourly "
     "int_inventory_reconciliation_hourly fact_inventory_snapshot+ "
@@ -131,10 +131,16 @@ def wait_spark_idle_task(cluster_id: str, **_: Any) -> bool:
     return not active
 
 
-def submit_spark_step_task(cluster_id: str, steps: list[dict], **_: Any) -> list[str]:
+def submit_spark_step_task(
+    cluster_id: str, steps: list[dict], *, reconcile_inventory: bool = False, **_: Any
+) -> list[str]:
     """PythonOperator callable run in the emr_spark pool. XCom is the step id list."""
     import boto3
 
+    if reconcile_inventory:
+        from inventory_frontier import promote_published_frontier_task
+
+        log.info("Inventory frontier preflight: %s", promote_published_frontier_task())
     return submit_when_idle(boto3.client("emr"), cluster_id, steps)
 
 
@@ -155,6 +161,24 @@ def inventory_spark_outcome_task(**context: Any) -> str:
 
     dag_run = context["dag_run"]
     state = getattr(dag_run.get_task_instance(INVENTORY_WAIT_TASK_ID), "state", None)
+    try:
+        from metadata_airflow import _observer, _writer, execution_id_for_context
+
+        observer = _observer()
+        writer = _writer(observer) if observer else None
+        if writer is not None:
+            try:
+                observer.record_pipeline_signal(
+                    writer,
+                    execution_id=execution_id_for_context(context),
+                    name="inventory_spark_held",
+                    value=float(state != "success"),
+                    detail=f"{INVENTORY_WAIT_TASK_ID}={state}",
+                )
+            finally:
+                writer.close()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("inventory hold metadata unavailable (fail-open): %s", exc)
     if state == "success":
         return "complete"
     subject, message = held_inventory_message(state, dag_run.run_id)

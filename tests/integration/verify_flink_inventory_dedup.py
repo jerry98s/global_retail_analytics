@@ -1,68 +1,83 @@
-"""Run the inventory Silver job's real dedup + window SQL on a bounded input.
+"""Run the inventory Silver job's raw validation, dedup and window SQL.
 
 Runs inside the local Flink image (PyFlink 1.17.1)::
 
     docker run --rm -v <repo>/streaming:/opt/streaming -v <repo>/tests:/opt/tests \
+        -v <repo>/spark/identity_resolution:/opt/inventory-contract:ro \
         retail-analytics/flink:1.17.1 python /opt/tests/integration/verify_flink_inventory_dedup.py
 
-Input, one product/store (UTC unless noted):
-  e1 09:05 -5 (no fractional seconds), e1 again (identical retry),
-  e2 09:20:00.25 +10, e1 09:40 +100 (same id, different payload),
-  e3 18:10+08:00 -2 (= 10:10 UTC), e4 unparseable timestamp +999.
-A retry must count once, a conflicting copy must not replace the first
-delivery, offsets convert to UTC and a bad timestamp must not crash the job,
-so hour 09 = +5 (received 10) and hour 10 = -2. The plan must be
-append-only, because silver.inventory_hourly is an append Iceberg table.
+The fixture uses the reference Nov 20-22 speed-layer events, a same-window
+conflict, and additional invalid inputs. The bounded source flushes every
+window for inspection. Live late arrival and Kafka recovery need a separate
+test with actual watermarks and checkpoints.
 """
 
 from __future__ import annotations
 
 import json
 import sys
-import tempfile
-from pathlib import Path
 
 sys.path.insert(0, "/opt/streaming/flink_jobs")
+sys.path.insert(0, "/opt/inventory-contract")
 
-from pyflink.table import EnvironmentSettings, ExplainDetail, TableEnvironment  # noqa: E402
 from pyflink.common import RowKind  # noqa: E402
+from pyflink.datastream import StreamExecutionEnvironment  # noqa: E402
+from pyflink.table import DataTypes, EnvironmentSettings, ExplainDetail, StreamTableEnvironment  # noqa: E402
 
-from inventory_silver_job import event_ts_sql, hourly_select_sql  # noqa: E402
+from inventory_silver_job import hourly_select_sql, validated_inventory_events  # noqa: E402
 
 EVENTS = [
-    ("e1", "2026-11-04T09:05:00+00:00", -5),
-    ("e1", "2026-11-04T09:05:00+00:00", -5),
-    ("e2", "2026-11-04T09:20:00.250000+00:00", 10),
-    ("e1", "2026-11-04T09:40:00+00:00", 100),
-    ("e3", "2026-11-04T18:10:00+08:00", -2),
-    ("e4", "not-a-timestamp", 999),
+    (1, "2026-11-20T09:10:00+00:00", -5),
+    (2, "2026-11-20T09:25:00.25+00:00", 10),
+    (1, "2026-11-20T09:10:00+00:00", -5),
+    (1, "2026-11-20T09:40:00+00:00", 100),  # Same-window payload conflict.
+    (3, "2026-11-20T18:05:00+08:00", -3),  # 10:05 UTC.
+    (5, "2026-11-21T11:05:00Z", -2),
 ]
-EXPECTED = {(20261104, 9, 5, 10), (20261104, 10, -2, 0)}
+EXPECTED = {(20261120, 9, 5, 10), (20261120, 10, -3, 0),
+            (20261121, 11, -2, 0), (20261122, 8, 3, 3),
+            (20261122, 9, 2**32 - 2, 2**32 - 2)}
+
+
+def payload(event_id, event_time="2026-11-20T09:10:00Z", qty_delta=999, **overrides):
+    event = dict(event_id=f"0806905c-5179-4839-a900-{event_id:012}", event_time=event_time,
+                 store_id="STORE-001", product_id="PROD-0001", qty_delta=qty_delta,
+                 event_type="adjustment", scanner_id="SCANNER-01", schema_version="2.0.0")
+    event.update(overrides)
+    return json.dumps(event).encode()
 
 
 def main() -> int:
-    src_dir = Path(tempfile.mkdtemp())
-    (src_dir / "events.json").write_text(
-        "".join(
-            json.dumps({"event_id": eid, "event_time": ts, "store_id": "S1",
-                        "product_id": "P1", "qty_delta": qty}) + "\n"
-            for eid, ts, qty in EVENTS
-        )
+    missing_scanner = json.loads(payload(99, "2026-11-21T12:15:00Z", -8))
+    del missing_scanner["scanner_id"]
+    records = [payload(*event) for event in EVENTS]
+    records.extend([
+        payload(4, event_time="2026-11-20T09:40:00-garbage"),
+        json.dumps(missing_scanner).encode(),
+        payload(7, qty_delta="999"),
+        payload(8, qty_delta=2**31),
+        payload(9, is_late="false"),
+        payload(10, schema_version="3.0.0"),
+        payload(11, event_type="shipment"),
+        payload(12, product_id="P1"),
+        payload(13, qty_delta=True),
+        b"{broken",
+        b"\xff",
+        None,
+        payload(6, "2026-11-22T08:10:00Z", 3),
+        payload(14, "2026-11-22T09:10:00Z", 2**31 - 1),
+        payload(15, "2026-11-22T09:20:00Z", 2**31 - 1),
+    ])
+    env = StreamExecutionEnvironment.get_execution_environment()
+    env.set_parallelism(1)
+    t_env = StreamTableEnvironment.create(env, EnvironmentSettings.in_streaming_mode())
+    raw = t_env.from_elements([(value,) for value in records],
+                              DataTypes.ROW([DataTypes.FIELD("raw_payload", DataTypes.BYTES())]))
+    inventory = validated_inventory_events(t_env, raw, watermark_interval="INTERVAL '60' SECOND")
+    t_env.create_temporary_view("inventory_events", inventory)
+    select = hourly_select_sql(
+        source="inventory_events", window_interval="INTERVAL '1' HOUR",
     )
-    t_env = TableEnvironment.create(EnvironmentSettings.in_streaming_mode())
-    t_env.get_config().set("parallelism.default", "1")
-    t_env.execute_sql(f"""
-        CREATE TABLE inventory_events (
-          event_id STRING,
-          event_time STRING,
-          event_ts AS {event_ts_sql()},
-          store_id STRING,
-          product_id STRING,
-          qty_delta INT,
-          WATERMARK FOR event_ts AS event_ts - INTERVAL '60' SECOND
-        ) WITH ('connector' = 'filesystem', 'path' = '{src_dir}', 'format' = 'json')
-    """)
-    select = hourly_select_sql(source="inventory_events", window_interval="INTERVAL '1' HOUR")
 
     plan = t_env.explain_sql(select, ExplainDetail.CHANGELOG_MODE)
     physical = plan.split("== Optimized Physical Plan ==", 1)[-1].split("== Optimized Execution Plan ==", 1)[0]
@@ -80,7 +95,7 @@ def main() -> int:
     print(f"row kinds: {[k.name for k in kinds]}")
     print(f"rows (date_key, hour, qty_delta_hour, qty_received_hour): {sorted(rows)}")
 
-    ok = append_only and all(k == RowKind.INSERT for k in kinds) and rows == EXPECTED
+    ok = append_only and len(kinds) == len(EXPECTED) and all(k == RowKind.INSERT for k in kinds) and rows == EXPECTED
     print("PASS" if ok else f"FAIL: expected append-only rows {sorted(EXPECTED)}")
     return 0 if ok else 1
 

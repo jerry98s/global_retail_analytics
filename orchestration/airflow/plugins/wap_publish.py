@@ -110,14 +110,18 @@ WAP_TABLES: list[tuple[str, str]] = [
 
 # Per-DAG subsets. These are disjoint by design — see "Table ownership" above.
 # Each DAG clones, builds, audits, and publishes exactly its own tables.
+FINANCE_INVENTORY_TABLES: list[tuple[str, str]] = [
+    ("finance", "fact_inventory_snapshot"),
+    ("control", "inventory_publication"),
+    ("summary", "inventory_daily_product_store"),
+    ("summary", "inventory_position_daily"),
+]
+
 FINANCE_SUMMARY_TABLES: list[tuple[str, str]] = [
     ("finance", "fact_sales"),
     ("finance", "fact_returns"),
-    ("finance", "fact_inventory_snapshot"),
-    ("control", "inventory_publication"),
     ("summary", "sales_daily_store"),
-    ("summary", "inventory_daily_product_store"),
-    ("summary", "inventory_position_daily"),
+    *FINANCE_INVENTORY_TABLES,
 ]
 
 MARKETING_TABLES: list[tuple[str, str]] = [
@@ -391,6 +395,12 @@ def publish_gold(
     _begin(conn, dialect)
     try:
         for schema, table, live_exists, columns, added in plan:
+            if (schema, table) == ("control", "inventory_publication"):
+                _exec(
+                    conn,
+                    "UPDATE control_pending.inventory_publication SET published_at = current_timestamp",
+                    dialect,
+                )
             if added:
                 log.info("WAP adding columns to %s.%s: %s", schema, table, added)
             for sql in build_publish_statements(
@@ -533,8 +543,14 @@ def _emit_metadata(result: dict[str, Any], context: dict[str, Any] | None) -> No
 # Airflow PythonOperator callables — referenced by the warehouse, marketing, and
 # catalog DAGs. Tests should call clone_live_to_pending / publish_gold directly
 # with a stub connection rather than importing these.
-def clone_finance_summary_task(**context: Any) -> dict[str, Any]:
-    return _airflow_entrypoint(FINANCE_SUMMARY_TABLES, "clone", **context)
+def finance_publication_tables(inventory_outcome: str | None) -> list[tuple[str, str]]:
+    if inventory_outcome == "held":
+        return [table for table in FINANCE_SUMMARY_TABLES if table not in FINANCE_INVENTORY_TABLES]
+    return FINANCE_SUMMARY_TABLES
+
+
+def clone_finance_summary_task(inventory_outcome: str | None = None, **context: Any) -> dict[str, Any]:
+    return _airflow_entrypoint(finance_publication_tables(inventory_outcome), "clone", **context)
 
 
 def clone_marketing_task(**context: Any) -> dict[str, Any]:
@@ -545,8 +561,8 @@ def clone_dim_product_task(**context: Any) -> dict[str, Any]:
     return _airflow_entrypoint(DIM_PRODUCT_TABLES, "clone", **context)
 
 
-def publish_finance_summary_task(**context: Any) -> dict[str, Any]:
-    return _airflow_entrypoint(FINANCE_SUMMARY_TABLES, "publish", **context)
+def publish_finance_summary_task(inventory_outcome: str | None = None, **context: Any) -> dict[str, Any]:
+    return _airflow_entrypoint(finance_publication_tables(inventory_outcome), "publish", **context)
 
 
 def publish_marketing_task(**context: Any) -> dict[str, Any]:

@@ -130,7 +130,9 @@ objects:
     owner: data-platform
     grain: (snapshot_date_key, snapshot_hour, product_id, store_id)
     timestamp_column: snapshot_date_key
-    freshness_sla_minutes: 120
+    # Last movement is informational. Checkpoint health and Iceberg commit
+    # age are separate from event age, especially in quiet stores.
+    freshness_sla_minutes: null
     is_active: true
 
   - object_fqn: intermediate.int_inventory_cutoff
@@ -262,9 +264,9 @@ objects:
     platform_layer: summary
     domain: supply
     owner: analytics-engineering
-    grain: (snapshot_date_key, product_key, store_key)
+    grain: (snapshot_date_key, product_id, product_key, store_key)
     timestamp_column: snapshot_date_key
-    freshness_sla_minutes: 1440
+    freshness_sla_minutes: null
     is_active: true
 
   - object_fqn: summary.inventory_position_daily

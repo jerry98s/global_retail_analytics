@@ -24,8 +24,8 @@ models:
     description: >
       Current stock per (product_id, store_id): the latest published balance in
       live finance.fact_inventory_snapshot plus Flink silver.inventory_hourly
-      hours after that pair's newest fact hour and outside Spark coverage
-      (ADR-012 speed layer). Built after the
+      hours at or after the live canonical coverage cutoff (ADR-012).
+      Canonical observations count only before that cutoff. Built after the
       warehouse publish; recomputed on every query.
     data_tests:
       - dbt_utils.unique_combination_of_columns:
@@ -43,10 +43,21 @@ models:
         description: "current_on_hand_qty floored at zero."
         tests: [not_null]
       - name: provisional_qty_delta
-        description: "Sum of Flink hourly deltas after this pair's newest fact hour, excluding Spark-covered hours; 0 when none."
+        description: "Sum of Flink hourly deltas at or after the live cutoff. Zero when no eligible hour exists or eligible movements net to zero."
         tests: [not_null]
       - name: as_of_hour_key
-        description: "YYYYMMDDHH of the newest hour in the balance; NULL for a pair with only an opening balance."
+        description: "YYYYMMDDHH of the newest observation included in the balance. NULL for a pair with only an opening balance. This is an observation timestamp."
       - name: is_provisional
-        description: "True when the balance includes a Flink hour Spark has not yet confirmed."
+        description: "True when the balance includes an eligible Flink hour or a legacy estimated fact, or the first canonical cutoff is unavailable."
+        tests: [not_null]
+      - name: last_provisional_observed_hour_key
+        description: "Newest Flink observation contributing to this pair since the live cutoff. NULL indicates no eligible observation. Check stream metadata for checkpoint health and completeness."
+      - name: canonical_cutoff_hour_exclusive
+        description: "Live canonical coverage boundary in YYYYMMDDHH. Hours at or after this boundary can be provisional."
+      - name: canonical_inventory_run_id
+        description: "Run id from live control.inventory_publication. The fact and cutoff publish together."
+      - name: canonical_published_at
+        description: "Timestamp stamped by WAP inside the publication transaction of the canonical release."
+      - name: canonical_coverage_status
+        description: "Live canonical coverage status. UNAVAILABLE indicates no control status. Source progress and Flink health require separate operational metadata."
         tests: [not_null]

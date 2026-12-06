@@ -30,7 +30,6 @@ GOLD_INCREMENTAL_MODELS = [
     "models/marts/marketing/dim_product.sql",
     "models/marts/marketing/fact_customer_session.sql",
     "models/marts/summary/sales_daily_store.sql",
-    "models/marts/summary/inventory_daily_product_store.sql",
     "models/marts/summary/inventory_position_daily.sql",
 ]
 GOLD_DIST_SORT = {
@@ -214,7 +213,8 @@ class TestInventoryLambda:
         assert "e.qty_delta_hour is null" in compact
         # delete+insert keys on product_id, so a re-keyed hour replaces its row.
         assert "'snapshot_hour', 'product_id', 'store_key'" in compact
-        assert "e.product_key <> p.product_key" in compact
+        assert "e.product_key <> coalesce(p.product_key, -1)" in compact
+        assert "coalesce(p.product_key, -1) as product_key" in compact
         # Stored hours that lost their movement are re-emitted, not left stale.
         assert "cast(0 as numeric(38, 0)) as qty_delta_hour" in compact
 
@@ -222,9 +222,12 @@ class TestInventoryLambda:
         src = _read(_DBT / "models/marts/summary/inventory_daily_product_store.sql")
         compact = " ".join(src.split())
         assert "max(snapshot_date_key)" not in compact
-        assert "t.ending_on_hand_qty <> d.ending_on_hand_qty" in compact
-        # A re-keyed fact day (ADR-016) must not leave its old product_key row.
-        assert "delete from {{ this }} where not exists" in compact
+        # Each release is a full rollup of the candidate, so a rekeyed day
+        # cannot retain a row with its previous surrogate.
+        assert "materialized='table'" in compact
+        assert "from {{ ref('fact_inventory_snapshot') }}" in compact
+        assert "group by snapshot_date_key, product_id, product_key, store_key" in compact
+        assert "{{ this }}" not in compact
         # Stockout duration needs dense hours: only inventory_position_daily has it.
         assert "stockout_hour_count" not in compact
 
@@ -381,6 +384,31 @@ class TestWapPublishHelper:
                 dialect="duckdb",
             )
         assert conn.execute("SELECT label FROM finance.fact_sales").fetchall() == [("live",)]
+
+    def test_pos_only_publish_preserves_held_inventory_release(self) -> None:
+        from orchestration.airflow.plugins import wap_publish
+
+        held_tables = wap_publish.FINANCE_INVENTORY_TABLES
+        pos_tables = wap_publish.finance_publication_tables("held")
+        assert held_tables and set(pos_tables).isdisjoint(held_tables)
+        assert set(pos_tables + held_tables) == set(wap_publish.FINANCE_SUMMARY_TABLES)
+        with self._duckdb_with({
+            "finance.fact_inventory_snapshot": [(1, "live")],
+            **{f"{schema}_pending.{table}": [(1, "pos candidate")] for schema, table in pos_tables},
+        }) as conn:
+            for schema, _ in pos_tables:
+                conn.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+            conn.execute("CREATE SCHEMA control")
+            conn.execute(
+                "CREATE TABLE control.inventory_publication AS "
+                "SELECT 'R1' AS inventory_run_id, 2026112100 AS closed_hour_exclusive, "
+                "TIMESTAMP '2026-11-21 01:15:00' AS published_at"
+            )
+            before = conn.execute("SELECT * FROM control.inventory_publication").fetchall()
+            result = wap_publish.publish_gold(conn, pos_tables, dialect="duckdb")
+            assert set(result["published"]) == {f"{schema}.{table}" for schema, table in pos_tables}
+            assert conn.execute("SELECT * FROM control.inventory_publication").fetchall() == before
+            assert conn.execute("SELECT label FROM finance.fact_inventory_snapshot").fetchone() == ("live",)
 
     def test_publish_adds_new_pending_columns_to_live(self) -> None:
         # on_schema_change='append_new_columns' appends to the pending clone;

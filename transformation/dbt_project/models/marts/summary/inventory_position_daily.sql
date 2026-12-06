@@ -32,9 +32,11 @@
   Keyed by product_id, not product_key: a product keeps one position across
   dim_product SCD2 versions.
 
-  stockout_hour_count: hours of the day the balance was <= 0. A balance holds
-  from its hour until the next movement hour, and the day starts with the
-  previous day's ending balance.
+  stockout_hour_count: estimated hours of the day the balance was <= 0. A
+  balance holds from its hour until the next observation hour, and the day
+  starts with the prior day's ending balance. Intrahour stockout durations
+  cannot be inferred. had_movement continues to mean a fact observation
+  exists. movement_event_count counts actual canonical movement events.
 
   Incremental: the fact rewrites past hours when Spark replaces a Flink hour
   (ADR-012), and a changed hour moves every later day of that pair. Each run
@@ -53,7 +55,9 @@ fact_hours as (
         f.snapshot_hour,
         cast(f.product_id as varchar) as product_id,
         cast(s.store_id as varchar) as store_id,
-        f.quantity_on_hand
+        f.quantity_on_hand,
+        f.movement_event_count,
+        f.qty_delta_hour
     from {{ ref('fact_inventory_snapshot') }} f
     inner join {{ source('gold_finance', 'dim_store') }} s
       on f.store_key = s.store_key
@@ -95,10 +99,25 @@ pairs as (
 ),
 
 day_end as (
-    select snapshot_date_key, product_id, store_id, quantity_on_hand as day_end_qty
+    select
+        snapshot_date_key,
+        product_id,
+        store_id,
+        quantity_on_hand as day_end_qty,
+        movement_event_count,
+        qty_delta_day
     from (
         select
-            *,
+            snapshot_date_key,
+            product_id,
+            store_id,
+            quantity_on_hand,
+            cast(sum(movement_event_count) over (
+                partition by snapshot_date_key, product_id, store_id
+            ) as bigint) as movement_event_count,
+            sum(qty_delta_hour) over (
+                partition by snapshot_date_key, product_id, store_id
+            ) as qty_delta_day,
             row_number() over (
                 partition by snapshot_date_key, product_id, store_id
                 order by snapshot_hour desc
@@ -115,6 +134,8 @@ grid as (
         p.store_id,
         p.opening_qty,
         e.day_end_qty,
+        coalesce(e.movement_event_count, 0) as movement_event_count,
+        coalesce(e.qty_delta_day, 0) as qty_delta_day,
         coalesce(
             last_value(e.day_end_qty ignore nulls) over (
                 partition by p.product_id, p.store_id
@@ -187,7 +208,9 @@ final as (
         cast(c.ending_qty as numeric(18, 4)) as ending_on_hand_qty,
         cast(greatest(c.ending_qty, 0) as numeric(18, 4)) as ending_available_qty,
         st.stockout_hour_count,
-        (c.day_end_qty is not null) as had_movement
+        (c.day_end_qty is not null) as had_movement,
+        c.movement_event_count,
+        c.qty_delta_day
     from carried c
     inner join stockouts st
       on c.snapshot_date_key = st.snapshot_date_key
@@ -199,7 +222,7 @@ final as (
 
 select f.*
 from final f
-{% if is_incremental() %}
+{% if is_incremental() and column_exists(this, 'movement_event_count') %}
 left join {{ this }} t
   on f.snapshot_date_key = t.snapshot_date_key
  and f.product_id = t.product_id
@@ -208,4 +231,8 @@ where t.snapshot_date_key is null
    or t.ending_on_hand_qty <> f.ending_on_hand_qty
    or t.stockout_hour_count <> f.stockout_hour_count
    or t.had_movement <> f.had_movement
+   or t.movement_event_count is null
+   or t.movement_event_count <> f.movement_event_count
+   or t.qty_delta_day is null
+   or t.qty_delta_day <> f.qty_delta_day
 {% endif %}

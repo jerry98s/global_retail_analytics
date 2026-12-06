@@ -116,11 +116,14 @@ def render_redshift() -> None:
                 delta=f"{int(row['provisional_qty_delta']):+,} provisional",
             )
             c2.metric("Published on hand", f"{int(row['published_on_hand_qty']):,}")
-            c3.metric("As of", data.format_hour_key(row["as_of_hour_key"]))
+            c3.metric("Latest observation hour", data.format_hour_key(row["last_observation_hour_key"]))
             st.caption(
-                f"Published through {data.format_hour_key(row['published_hour_key'])}; "
-                f"{int(row['provisional_pairs']):,} product/store pairs include provisional hours."
+                f"Canonical cutoff (exclusive) {data.format_hour_key(row['canonical_cutoff_hour_exclusive'])} · "
+                f"Coverage {row['canonical_coverage_status']} · "
+                f"{int(row['provisional_pairs']):,} product/store positions are provisional."
             )
+            if pd.notna(row["canonical_published_at"]):
+                st.caption(f"Canonical publication {row['canonical_published_at']}")
 
         st.subheader("Inventory position")
         st.caption(

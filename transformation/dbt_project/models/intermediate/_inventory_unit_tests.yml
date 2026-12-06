@@ -16,12 +16,12 @@ unit_tests:
           - {event_time: "2026-11-04 11:05:00", product_id: P1, store_id: S1, qty_delta: -1, export_run_id: R1}
     expect:
       rows:
-        - {snapshot_date_key: 20261104, snapshot_hour: 10, product_id: P1, store_id: S1, qty_delta_hour: 5, qty_received_hour: 10, is_estimated: false, export_run_id: R1}
+        - {snapshot_date_key: 20261104, snapshot_hour: 10, product_id: P1, store_id: S1, qty_delta_hour: 5, qty_received_hour: 10, movement_event_count: 2, is_estimated: false, export_run_id: R1}
 
   - name: inventory_publication_copies_the_cutoff_without_a_stock_change
     description: >
       The control row advances the cutoff even when this build changes no
-      inventory balance. published_at is the build clock and is not asserted.
+      inventory balance. WAP replaces the candidate timestamp at publication.
     model: inventory_publication
     given:
       - input: ref('int_inventory_cutoff')

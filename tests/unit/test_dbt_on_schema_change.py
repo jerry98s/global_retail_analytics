@@ -113,22 +113,12 @@ def test_incremental_model_declares_safe_on_schema_change(model_path: Path) -> N
 
 
 def test_all_incremental_models_covered() -> None:
-    """Sanity check: we found at least the known incremental models. If
-    this test fails, either a model was deleted (update the count down) or
-    a new model was added without `materialized='incremental'` declared
-    properly (the parametrized test above will catch the missing
-    on_schema_change; this test catches accidental removal of the
-    incremental materialization itself)."""
-    # identity_graph is a full rebuild (ADR-003): identifiers that leave the
-    # graph must leave the published table, which delete+insert would keep.
-    # int_session_reconstruction and sessions_daily_platform are full rebuilds
-    # too: sessions of any age can change after late events or identity changes.
-    # dim_customer and int_rfm_scoring are full rebuilds: RFM scores are
-    # relative across customers, and merged-away customer keys must leave.
-    #   fact_sales, fact_returns, fact_inventory_snapshot, fact_customer_session,
-    #   dim_product, sales_daily_store, inventory_daily_product_store,
-    #   inventory_position_daily
-    assert len(_INCREMENTAL_MODELS) == 8, (
-        f"Expected 8 incremental models, found {len(_INCREMENTAL_MODELS)}: "
-        f"{[str(p.relative_to(_REPO_ROOT)) for p in _INCREMENTAL_MODELS]}"
-    )
+    """Catch accidental changes to the set of models requiring schema migration."""
+    assert {path.stem for path in _INCREMENTAL_MODELS} == {
+        "fact_sales", "fact_returns", "fact_inventory_snapshot", "fact_customer_session",
+        "dim_product", "sales_daily_store", "inventory_position_daily",
+    }
+    # The sparse summary rebuilds every candidate day and version from the
+    # fact to remove obsolete version keys during a catalog correction.
+    sparse = _REPO_ROOT / "transformation/dbt_project/models/marts/summary/inventory_daily_product_store.sql"
+    assert "materialized='table'" in sparse.read_text(encoding="utf-8")

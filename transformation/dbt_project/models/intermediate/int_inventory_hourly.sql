@@ -41,6 +41,7 @@ select
     cast(sum(e.qty_delta) as numeric(38, 0)) as qty_delta_hour,
     cast(sum(case when e.qty_delta > 0 then e.qty_delta else 0 end) as numeric(38, 0))
         as qty_received_hour,
+    count(*) as movement_event_count,
     false as is_estimated,
     min(e.export_run_id) as export_run_id
 from events e

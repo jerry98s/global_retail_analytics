@@ -11,8 +11,8 @@ unit_tests:
     given:
       - input: ref('fact_inventory_snapshot')
         rows:
-          - {snapshot_date_key: 20261104, snapshot_hour: 9, product_id: P1, store_key: 1, quantity_on_hand: 0}
-          - {snapshot_date_key: 20261104, snapshot_hour: 18, product_id: P1, store_key: 1, quantity_on_hand: 10}
+          - {snapshot_date_key: 20261104, snapshot_hour: 9, product_id: P1, store_key: 1, quantity_on_hand: 0, qty_delta_hour: -5, movement_event_count: 1}
+          - {snapshot_date_key: 20261104, snapshot_hour: 18, product_id: P1, store_key: 1, quantity_on_hand: 10, qty_delta_hour: 10, movement_event_count: 1}
       - input: ref('inventory_publication')
         rows:
           - {closed_hour_exclusive: 2026110500}
@@ -27,7 +27,7 @@ unit_tests:
           - {product_id: P1, store_id: S1, opening_qty: 5}
     expect:
       rows:
-        - {snapshot_date_key: 20261104, product_id: P1, store_id: S1, ending_on_hand_qty: 10, stockout_hour_count: 9}
+        - {snapshot_date_key: 20261104, product_id: P1, store_id: S1, ending_on_hand_qty: 10, stockout_hour_count: 9, movement_event_count: 2, qty_delta_day: 5}
 
   - name: inventory_position_daily_runs_through_the_last_closed_day
     description: >
@@ -43,8 +43,8 @@ unit_tests:
     given:
       - input: ref('fact_inventory_snapshot')
         rows:
-          - {snapshot_date_key: 20261104, snapshot_hour: 18, product_id: P1, store_key: 1, quantity_on_hand: 10}
-          - {snapshot_date_key: 20261107, snapshot_hour: 9, product_id: P1, store_key: 1, quantity_on_hand: 4}
+          - {snapshot_date_key: 20261104, snapshot_hour: 18, product_id: P1, store_key: 1, quantity_on_hand: 10, qty_delta_hour: 10, movement_event_count: 1}
+          - {snapshot_date_key: 20261107, snapshot_hour: 9, product_id: P1, store_key: 1, quantity_on_hand: 4, qty_delta_hour: -6, movement_event_count: 1}
       - input: ref('inventory_publication')
         rows:
           - {closed_hour_exclusive: 2026110710}
@@ -99,4 +99,44 @@ unit_tests:
           - {product_id: P1, store_id: S1, opening_qty: 5}
     expect:
       rows:
-        - {snapshot_date_key: 20261104, product_id: P1, store_id: S1, store_key: 1, ending_on_hand_qty: 5, stockout_hour_count: 0, had_movement: false}
+        - {snapshot_date_key: 20261104, product_id: P1, store_id: S1, store_key: 1, ending_on_hand_qty: 5, stockout_hour_count: 0, had_movement: false, movement_event_count: 0, qty_delta_day: 0}
+
+  - name: inventory_position_daily_separates_observations_events_and_net_movement
+    description: >
+      A negative balance carries through a quiet day. A retained observation
+      has no events, while offsetting movements cancel. A receipt ends the
+      negative position with the expected hour count.
+    model: inventory_position_daily
+    overrides:
+      macros:
+        is_incremental: false
+    given:
+      - input: ref('fact_inventory_snapshot')
+        rows:
+          - {snapshot_date_key: 20261104, snapshot_hour: 22, product_id: P1, store_key: 1, quantity_on_hand: -3, movement_event_count: 1, qty_delta_hour: -8}
+          - {snapshot_date_key: 20261106, snapshot_hour: 5, product_id: P1, store_key: 1, quantity_on_hand: -3, movement_event_count: 0, qty_delta_hour: 0}
+          - {snapshot_date_key: 20261107, snapshot_hour: 4, product_id: P1, store_key: 1, quantity_on_hand: -3, movement_event_count: 2, qty_delta_hour: 0}
+          - {snapshot_date_key: 20261108, snapshot_hour: 6, product_id: P1, store_key: 1, quantity_on_hand: 4, movement_event_count: 1, qty_delta_hour: 7}
+      - input: ref('inventory_publication')
+        rows:
+          - {closed_hour_exclusive: 2026110900}
+      - input: source('gold_finance', 'dim_store')
+        rows:
+          - {store_key: 1, store_id: S1}
+      - input: source('gold_finance', 'dim_date')
+        rows:
+          - {date_key: 20261104}
+          - {date_key: 20261105}
+          - {date_key: 20261106}
+          - {date_key: 20261107}
+          - {date_key: 20261108}
+      - input: ref('inventory_opening_balance')
+        rows:
+          - {product_id: P1, store_id: S1, opening_qty: 5}
+    expect:
+      rows:
+        - {snapshot_date_key: 20261104, product_id: P1, ending_on_hand_qty: -3, ending_available_qty: 0, stockout_hour_count: 2, had_movement: true, movement_event_count: 1, qty_delta_day: -8}
+        - {snapshot_date_key: 20261105, product_id: P1, ending_on_hand_qty: -3, ending_available_qty: 0, stockout_hour_count: 24, had_movement: false, movement_event_count: 0, qty_delta_day: 0}
+        - {snapshot_date_key: 20261106, product_id: P1, ending_on_hand_qty: -3, ending_available_qty: 0, stockout_hour_count: 24, had_movement: true, movement_event_count: 0, qty_delta_day: 0}
+        - {snapshot_date_key: 20261107, product_id: P1, ending_on_hand_qty: -3, ending_available_qty: 0, stockout_hour_count: 24, had_movement: true, movement_event_count: 2, qty_delta_day: 0}
+        - {snapshot_date_key: 20261108, product_id: P1, ending_on_hand_qty: 4, ending_available_qty: 4, stockout_hour_count: 6, had_movement: true, movement_event_count: 1, qty_delta_day: 7}

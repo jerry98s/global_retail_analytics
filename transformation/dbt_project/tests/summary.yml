@@ -60,7 +60,7 @@ models:
   - name: inventory_daily_product_store
     description: >
       Daily product/store inventory summary from fact_inventory_snapshot only.
-      Grain: (snapshot_date_key, product_key, store_key).
+      Grain: (snapshot_date_key, product_id, product_key, store_key).
     columns:
       - name: snapshot_date_key
         tests:
@@ -70,12 +70,18 @@ models:
                 to: source('gold_finance', 'dim_date')
                 field: date_key
       - name: product_key
+        description: "Historical product-version key or -1 when no as-of catalog version exists."
         tests:
           - not_null
           - relationships:
               arguments:
                 to: source('gold_marketing', 'dim_product')
                 field: product_key
+              config:
+                where: "product_key <> -1"
+      - name: product_id
+        description: "Natural product identifier. Distinguishes products that share the unknown key."
+        tests: [not_null]
       - name: store_key
         tests:
           - not_null
@@ -98,6 +104,7 @@ models:
           arguments:
             combination_of_columns:
               - snapshot_date_key
+              - product_id
               - product_key
               - store_key
 
@@ -135,6 +142,7 @@ models:
           - not_null
           - non_negative
       - name: stockout_hour_count
+        description: "Estimated hours with on-hand at or below zero using hourly balances. Intrahour duration is unavailable."
         tests:
           - not_null
           - dbt_utils.accepted_range:
@@ -142,7 +150,13 @@ models:
                 min_value: 0
                 max_value: 24
       - name: had_movement
-        description: TRUE when the fact has at least one hour for this product/store on this day.
+        description: "Legacy observation flag. TRUE when the fact contains an hour for this product/store on this day, including a retained hour with zero events after correction."
+        tests: [not_null]
+      - name: movement_event_count
+        description: "Number of accepted canonical events for this product/store/date, including events which offset one another."
+        tests: [not_null, non_negative]
+      - name: qty_delta_day
+        description: "Net movement units for this product/store/date. Zero can mean no events or offsetting movements."
         tests: [not_null]
     tests:
       - dbt_utils.unique_combination_of_columns:

@@ -11,7 +11,8 @@
   Built from int_inventory_cutoff and published in the same WAP transaction
   as fact_inventory_snapshot, so the cutoff advances even when no stock
   moved, and it cannot disagree with the balances. Serving reads the live
-  row. published_at is the build time; the publish commits it with the fact.
+  row. WAP replaces the candidate's published_at with the publication clock
+  in that transaction.
   Incomplete coverage does not block this row: closed_hour_exclusive holds
   at the last proven hour and coverage_status stays INCOMPLETE.
 */

@@ -61,9 +61,10 @@ try:
     from .canonical_events import log_stage, promote_events
     from .consumer_exports import new_run_id, publish
     from .kafka_frontier import (
+        PublishedFrontier,
         kafka_client_properties,
         parse_acknowledged_loss,
-        proven_end_offsets,
+        read_frontiers,
         read_published_frontier,
         write_inventory_coverage,
     )
@@ -83,9 +84,10 @@ except ImportError:
     from canonical_events import log_stage, promote_events
     from consumer_exports import new_run_id, publish
     from kafka_frontier import (
+        PublishedFrontier,
         kafka_client_properties,
         parse_acknowledged_loss,
-        proven_end_offsets,
+        read_frontiers,
         read_published_frontier,
         write_inventory_coverage,
     )
@@ -169,6 +171,8 @@ def _parse_args() -> argparse.Namespace:
                         help='Flink watermark delay used to age the cutoff')
     parser.add_argument('--inventory-lateness-seconds', type=int, default=3600,
                         help='How long an event_time may precede its Kafka arrival')
+    parser.add_argument('--inventory-bronze-catchup-seconds', type=int, default=45,
+                        help='Allow a Bronze checkpoint to commit after sampling Kafka offsets')
     parser.add_argument("--bronze-warehouse", required=True,
                         help="Iceberg Hadoop catalog warehouse holding bronze.*_records")
     parser.add_argument("--silver-warehouse", required=True,
@@ -437,34 +441,15 @@ def _streams_for(mode: str) -> tuple[str, ...]:
     return ('clickstream', 'inventory')
 
 
-def _previous_cutoff(spark: SparkSession, root: str) -> tuple[str | None, int | None, dict[int, int]]:
-    """Run id, cutoff and proven end offsets of the last published inventory run.
-
-    The finance DAG promotes a run's frontier only after its WAP publish, so an
-    audited-but-unpublished run is never the starting point. A lake whose last
-    publish predates the frontier file falls back to the Silver cutoff once.
-    """
+def _previous_cutoff(spark: SparkSession, root: str) -> PublishedFrontier | None:
+    """Read only the frontier reconciled with committed Gold by the runner."""
     published = read_published_frontier(spark, root)
-    if published is not None:
-        print(f'inventory frontier: published run {published[0]}, cutoff {published[1]}', flush=True)
-        return published
-    print('inventory frontier: no published frontier, starting from the Silver cutoff', flush=True)
-    cutoff_table = f'{SILVER_CATALOG}.silver.inventory_cutoff'
-    coverage_table = f'{SILVER_CATALOG}.silver.inventory_partition_coverage'
-    if not spark.catalog.tableExists(cutoff_table):
-        return None, None, {}
-    cutoff_columns = {field.name for field in spark.table(cutoff_table).schema.fields}
-    if 'closed_hour_exclusive' not in cutoff_columns:
-        return None, None, {}
-    row = spark.table(cutoff_table).orderBy(F.desc('closed_hour_exclusive')).first()
-    closed = None if row is None or row.closed_hour_exclusive is None else int(row.closed_hour_exclusive)
-    ends: dict[int, int] = {}
-    if spark.catalog.tableExists(coverage_table):
-        coverage_columns = {field.name for field in spark.table(coverage_table).schema.fields}
-        if {'required_start_offset', 'required_end_offset'} <= coverage_columns:
-            rows = [item.asDict() for item in spark.table(coverage_table).collect()]
-            ends = proven_end_offsets(rows)
-    return None, closed, ends
+    if published is None:
+        print('inventory frontier: first publish, checking coverage from offset zero', flush=True)
+    else:
+        print(f'inventory frontier: published run {published.run_id}, cutoff '
+              f'{published.closed_hour_exclusive}', flush=True)
+    return published
 
 
 def _pinned_inventory(spark: SparkSession, snapshot_id: int | None):
@@ -568,11 +553,33 @@ def main() -> None:
         raise ValueError('--pos-loyalty-path is required unless --canonical-only or --mode inventory is set')
     if 'inventory' in streams and not args.kafka_bootstrap_servers:
         raise ValueError('--kafka-bootstrap-servers is required when inventory coverage is written')
-    client_properties = kafka_client_properties(args.kafka_security_protocol, args.kafka_sasl_mechanism)
-    acknowledged_loss = parse_acknowledged_loss(args.acknowledge_kafka_loss, args.inventory_partitions)
+    if 'inventory' in streams:
+        if args.inventory_bronze_catchup_seconds < 0:
+            raise ValueError('--inventory-bronze-catchup-seconds must be nonnegative')
+        inventory_started = datetime.now(timezone.utc)
+        previous = _previous_cutoff(spark, _consumer_root(args))
+        client_properties = kafka_client_properties(args.kafka_security_protocol, args.kafka_sasl_mechanism)
+        acknowledged_loss = parse_acknowledged_loss(args.acknowledge_kafka_loss, args.inventory_partitions)
+        frontiers = read_frontiers(
+            spark, args.kafka_bootstrap_servers, args.inventory_topic, args.inventory_partitions, client_properties
+        )
+        sampled_at = time.monotonic()
+        previous_ends = previous.end_offsets if previous else {}
+        has_new_offsets = any(
+            frontier.sampled_end_offset is not None
+            and frontier.sampled_end_offset > previous_ends.get(partition, 0)
+            for partition, frontier in frontiers.items()
+        )
     # Pin the loyalty manifest before any write. A gap fails this run and
     # leaves the previous identity tables in place.
     loyalty_files = pin_loyalty(spark, args.pos_loyalty_path) if run_identity else []
+    if 'inventory' in streams and has_new_offsets:
+        # Allow a checkpoint to commit before pinning, then verify coverage
+        # from the pinned snapshot regardless of how long Flink took.
+        wait = args.inventory_bronze_catchup_seconds - (time.monotonic() - sampled_at)
+        if wait > 0:
+            print(f'inventory frontier: allowing {wait:.1f}s for Bronze checkpoint commits', flush=True)
+            time.sleep(wait)
     # One run id for every export this mode writes, so dbt can check it combined one run.
     run_id = new_run_id()
     snapshots: dict[str, int | None] = {}
@@ -581,24 +588,20 @@ def main() -> None:
         streams=streams, snapshots=snapshots,
     )
     if 'inventory' in streams:
-        published_run, previous_closed, previous_ends = _previous_cutoff(spark, _consumer_root(args))
         write_inventory_coverage(
             spark,
             raw=_pinned_inventory(spark, snapshots.get('inventory')),
             snapshot_id=snapshots.get('inventory'),
-            brokers=args.kafka_bootstrap_servers,
+            frontiers=frontiers,
             topic=args.inventory_topic,
             expected_partitions=args.inventory_partitions,
             watermark_seconds=args.inventory_watermark_seconds,
             lateness_seconds=args.inventory_lateness_seconds,
-            run_started=datetime.now(timezone.utc),
+            run_started=inventory_started,
             run_id=run_id,
             silver_catalog=SILVER_CATALOG,
             root=_consumer_root(args),
-            previous_closed_hour=previous_closed,
-            previous_end_offsets=previous_ends,
-            published_run_id=published_run,
-            client_properties=client_properties,
+            previous=previous,
             acknowledged_loss=acknowledged_loss,
         )
     if not run_identity:

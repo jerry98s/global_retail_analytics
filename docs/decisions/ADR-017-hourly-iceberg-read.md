@@ -19,7 +19,10 @@ Redshift do not see. The copy made current stock as old as the Spark job.
 
 1. **Read the committed snapshot.** Local DuckDB loads
    `silver.inventory_hourly` from the current snapshot's manifest list.
-   A file left in `data/` that the snapshot does not list is not a row.
+   The loader pins the HadoopCatalog metadata version and decodes the Avro
+   manifest entries. It skips deleted data files and ignores orphan files.
+   An active row-level position or equality delete fails the local append-only
+   reader before replacing DuckDB. A local refresh runs the bridge again.
 2. **Cloud commits that table through Glue.** The hourly Flink job uses
    `GlueCatalog` when `ICEBERG_SILVER_CATALOG_IMPL` is set. Bronze and the
    other Silver tables stay on the Hadoop catalog and their Parquet exports.
@@ -42,8 +45,9 @@ Redshift do not see. The copy made current stock as old as the Spark job.
   That role is supplied to Terraform; this repo does not own it.
 - `export_run_id` is gone from `silver.inventory_hourly`. The one-export
   test goes with it.
-- The Redshift query that proves a commit is visible was not run from this
-  workspace. The local snapshot read is the check that stands in for it.
+- The local bridge verifies committed files and logs the snapshot ID and
+  commit time. Cloud visibility and checkpoint resume require the
+  [dev integration check](../runbooks/inventory-publication.md#cloud-integration-gate).
 
 ## Alternatives considered
 

@@ -25,8 +25,8 @@
   table (dropping a live column aborts WAP) and is always false. This mart
   adds the running balance and the surrogate-key joins to dim_product and
   dim_store. product_key is the dim_product version valid on the snapshot
-  date (as-of SCD2, ADR-016); the balance runs per product_id, so it carries
-  across versions.
+  date (as-of SCD2, ADR-016), or -1 until such a version exists. The
+  balance runs per product_id and carries across versions.
 
   quantity_on_hand: reference.inventory_opening_balance.opening_qty (0 when the
                     product/store has no opening count) plus the cumulative
@@ -39,17 +39,14 @@
   Incremental strategy: past hours change when Spark replaces a Flink hour or
   picks up a late scan, and every later balance of that product/store moves
   with it. Each run recomputes all balances from full history and upserts
-  only rows that are new or whose balance, movement, is_estimated or
-  product_key changed. A row stored before qty_delta_hour existed has it
-  NULL and is rewritten once.
+  only rows whose keys, balance, movement, event count or estimate changed.
+  Older rows missing movement quantities or event counts are rewritten once.
   - delete+insert keys on product_id, not product_key, so an hour whose
     as-of version changed (a corrected dimension history) replaces its row.
-  - A stored hour that no longer has movement is re-emitted with delta 0 and
-    the carried balance, so it cannot keep a stale number.
-  - Hours of a product the catalog DAG has not published yet are held back
-    rather than stored under the unknown key. Balances are recomputed from
-    full history, so held-back hours land on the first run after the product
-    publishes.
+  - A stored hour that no longer has movement is re-emitted with zero delta
+    and event count, and the carried balance.
+  - An unmapped product keeps all hours under its natural id and surrogate
+    key -1. When the catalog publishes an as-of version, the row rekeys.
   - A table from before product_id existed is emptied by the pre-hook and
     rebuilt from int_inventory_hourly once.
   Crash-resilient: a partial insert is just more rows that already match.
@@ -62,6 +59,7 @@ with hourly as (
         product_id,
         store_id,
         qty_delta_hour,
+        movement_event_count,
         is_estimated
     from {{ ref('int_inventory_hourly') }}
 ),
@@ -82,6 +80,11 @@ existing as (
         {%- else -%}
         cast(null as numeric(38, 0)) as qty_delta_hour,
         {%- endif %}
+        {% if column_exists(this, 'movement_event_count') -%}
+        t.movement_event_count,
+        {%- else -%}
+        cast(null as bigint) as movement_event_count,
+        {%- endif %}
         t.is_estimated
     from {{ this }} t
     inner join {{ source('gold_finance', 'dim_store') }} s
@@ -96,6 +99,7 @@ existing as (
         cast(null as varchar) as store_id,
         cast(null as numeric(38, 0)) as quantity_on_hand,
         cast(null as numeric(38, 0)) as qty_delta_hour,
+        cast(null as bigint) as movement_event_count,
         cast(null as boolean) as is_estimated
     where 1 = 0
     {% endif %}
@@ -109,6 +113,7 @@ movements as (
         product_id,
         store_id,
         cast(sum(qty_delta_hour) as numeric(38, 0)) as qty_delta_hour,
+        cast(sum(movement_event_count) as bigint) as movement_event_count,
         (max(case when is_estimated then 1 else 0 end) = 1) as is_estimated
     from (
         select
@@ -117,6 +122,7 @@ movements as (
             product_id,
             store_id,
             qty_delta_hour,
+            movement_event_count,
             is_estimated
         from hourly
         {% if is_incremental() %}
@@ -127,6 +133,7 @@ movements as (
             product_id,
             store_id,
             cast(0 as numeric(38, 0)) as qty_delta_hour,
+            cast(0 as bigint) as movement_event_count,
             false as is_estimated
         from existing
         {% endif %}
@@ -146,6 +153,7 @@ with_running_balance as (
         si.store_id,
         si.is_estimated,
         si.qty_delta_hour,
+        si.movement_event_count,
         coalesce(cast(o.opening_qty as numeric(38, 0)), 0)
         + sum(si.qty_delta_hour) over (
             partition by si.product_id, si.store_id
@@ -161,13 +169,14 @@ with_running_balance as (
 select
     f.snapshot_date_key,
     f.snapshot_hour,
-    p.product_key,
+    coalesce(p.product_key, -1) as product_key,
     f.product_id,
     s.store_key,
     f.qty_delta_hour,
     f.quantity_on_hand,
     greatest(f.quantity_on_hand, 0) as quantity_available,
-    f.is_estimated
+    f.is_estimated,
+    f.movement_event_count
 from with_running_balance f
 left join {{ product_versions() }} p
   on f.product_id = p.product_id
@@ -180,15 +189,12 @@ left join existing e
  and f.snapshot_hour = e.snapshot_hour
  and f.product_id = e.product_id
  and f.store_id = e.store_id
-where p.product_key is not null
-  and (
-      e.product_key is null
-      or e.product_key <> p.product_key
-      or e.quantity_on_hand <> f.quantity_on_hand
-      or e.qty_delta_hour is null
-      or e.qty_delta_hour <> f.qty_delta_hour
-      or e.is_estimated <> f.is_estimated
-  )
-{% else %}
-where p.product_key is not null
+where e.product_key is null
+   or e.product_key <> coalesce(p.product_key, -1)
+   or e.quantity_on_hand <> f.quantity_on_hand
+   or e.qty_delta_hour is null
+   or e.qty_delta_hour <> f.qty_delta_hour
+   or e.movement_event_count is null
+   or e.movement_event_count <> f.movement_event_count
+   or e.is_estimated <> f.is_estimated
 {% endif %}

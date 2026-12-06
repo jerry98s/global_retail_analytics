@@ -224,14 +224,23 @@ _FRESHNESS_SQL = """
 
 # Speed-layer read (ADR-012): published balance plus Flink hours after it.
 INVENTORY_LIVE = """
-    SELECT SUM(published_on_hand_qty) AS published_on_hand_qty,
+    WITH stock AS (
+        SELECT SUM(published_on_hand_qty) AS published_on_hand_qty,
            SUM(provisional_qty_delta) AS provisional_qty_delta,
            SUM(current_on_hand_qty) AS current_on_hand_qty,
            SUM(current_available_qty) AS current_available_qty,
-           MAX(published_hour_key) AS published_hour_key,
-           MAX(as_of_hour_key) AS as_of_hour_key,
+           MAX(as_of_hour_key) AS last_observation_hour_key,
            SUM(CASE WHEN is_provisional THEN 1 ELSE 0 END) AS provisional_pairs
-    FROM serving.inventory_current_position
+        FROM serving.inventory_current_position
+    ),
+    publication AS (
+        SELECT MAX(closed_hour_exclusive) AS canonical_cutoff_hour_exclusive,
+               MAX(published_at) AS canonical_published_at,
+               COALESCE(MAX(coverage_status), 'UNAVAILABLE') AS canonical_coverage_status
+        FROM control.inventory_publication
+    )
+    SELECT stock.*, publication.*
+    FROM stock CROSS JOIN publication
 """
 
 

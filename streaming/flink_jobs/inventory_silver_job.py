@@ -1,6 +1,6 @@
 """
 Inventory silver Flink job.
-Pipeline: Kafka -> dedup -> watermark -> hourly window aggregation -> Iceberg Silver.
+Pipeline: Kafka -> contract filter -> watermark -> window dedup and aggregation -> Iceberg Silver.
 Writes silver.inventory_hourly (speed layer for finance.fact_inventory_snapshot, ADR-012).
 """
 
@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Any, Dict
+from datetime import datetime, timedelta
+from typing import Any, Dict, Iterator
 
+from pyflink.common import Row, Types
 from pyflink.datastream import CheckpointingMode, StreamExecutionEnvironment
 from pyflink.datastream.checkpoint_config import ExternalizedCheckpointCleanup
-from pyflink.table import EnvironmentSettings, StreamTableEnvironment
+from pyflink.table import EnvironmentSettings, Schema, StreamTableEnvironment, Table
 
 from _config import (  # noqa: E402
     apply_state_config,
@@ -27,12 +29,15 @@ from lake_names import (  # noqa: E402
     SILVER_NAMESPACE,
     INVENTORY_HOURLY,
 )
+from event_contract import parse_event  # noqa: E402
 
 # Flink SQL INTERVAL literal, e.g. INTERVAL '1' HOUR (prod) or INTERVAL '1' MINUTE (local).
 _WINDOW_INTERVAL_RE = re.compile(
     r"^INTERVAL\s+'\d+'\s+(SECOND|MINUTE|HOUR|DAY)$",
     re.IGNORECASE,
 )
+_UTC_EPOCH = datetime(1970, 1, 1)
+_MILLISECOND = timedelta(milliseconds=1)
 
 
 def _silver_window_interval() -> str:
@@ -129,21 +134,8 @@ def run() -> None:
     security_opts = kafka_security_options(flink_cfg)
     t_env.execute_sql(
         f"""
-        CREATE TABLE default_catalog.default_database.inventory_events (
-          event_id STRING,
-          event_time STRING,
-          -- JSON TIMESTAMP(3) does not reliably bind producer
-          -- `...T...+00:00` strings; parse the string instead.
-          event_ts AS {event_ts_sql()},
-          store_id STRING,
-          product_id STRING,
-          qty_delta INT,
-          event_type STRING,
-          scanner_id STRING,
-          is_late BOOLEAN,
-          -- Watermark asymmetry (P3.2): silver default 60s (wider than bronze).
-          -- Tunable via inventory_silver_watermark_delay_seconds.
-          WATERMARK FOR event_ts AS event_ts - {silver_wm}
+        CREATE TABLE default_catalog.default_database.inventory_raw (
+          raw_payload BYTES
         ) WITH (
           'connector' = 'kafka',
           'topic' = '{flink_cfg["inventory_topic"]}',
@@ -160,16 +152,17 @@ def run() -> None:
           -- discovery every 5 minutes (see inventory_bronze_job.py for
           -- the full rationale).
           'properties.partition.discovery.interval.ms' = '300000',
-          'format' = 'json',
-          'json.fail-on-missing-field' = 'false',
-          'json.ignore-parse-errors' = 'true'
+          'format' = 'raw'
           {security_opts}
         )
         """
     )
 
+    raw_table = t_env.from_path("default_catalog.default_database.inventory_raw")
+    inventory = validated_inventory_events(t_env, raw_table, watermark_interval=silver_wm)
+    t_env.create_temporary_view("inventory_events", inventory)
     job_sql = f"INSERT INTO {target}\n" + hourly_select_sql(
-        source="default_catalog.default_database.inventory_events",
+        source="inventory_events",
         window_interval=window_interval,
     )
 
@@ -179,41 +172,43 @@ def run() -> None:
         print(f"Started job: {job_client.get_job_id()}")
 
 
-def event_ts_sql(column: str = "event_time") -> str:
-    """UTC rowtime from an ISO-8601 string, never null.
+def _valid_inventory_rows(row: Row) -> Iterator[Row]:
+    event = parse_event(row[0], "inventory")
+    if event["error_reason"] is None:
+        event_ts = datetime.fromisoformat(event["event_time"])
+        yield Row(event["event_id"], (event_ts - _UTC_EPOCH) // _MILLISECOND,
+                  event["store_id"], event["product_id"], event["qty_delta"])
 
-    Accepts any (or no) fractional seconds and a trailing Z or +/-HH:MM
-    offset, matching Spark's to_timestamp. A null rowtime fails the watermark
-    operator and restarts the job, so an unparseable value becomes 1970: its
-    window closed long ago and Flink drops it, while Bronze keeps the raw record.
 
-    CASE, not COALESCE: on Flink 1.17.1 a COALESCE in a watermarked computed
-    column fails code generation on the TaskManager (FLINK-28693).
-    """
-    def offset(group: int) -> str:
-        return f"REGEXP_EXTRACT({column}, '([+-])([0-9][0-9]):([0-9][0-9])$', {group})"
-
-    offset_minutes = (
-        f"(CASE WHEN {offset(1)} IN ('+', '-')"
-        f" THEN (CASE WHEN {offset(1)} = '-' THEN -1 ELSE 1 END)"
-        f" * (CAST({offset(2)} AS INT) * 60 + CAST({offset(3)} AS INT))"
-        f" ELSE 0 END)"
+def validated_inventory_events(
+    t_env: StreamTableEnvironment, raw_table: Table, *, watermark_interval: str
+) -> Table:
+    """Validate raw Kafka values before they can affect event time or stock."""
+    t_env.get_config().set_local_timezone("UTC")
+    validated = t_env.to_data_stream(raw_table).flat_map(
+        _valid_inventory_rows,
+        output_type=Types.ROW_NAMED(
+            ["event_id", "event_ts_ms", "store_id", "product_id", "qty_delta"],
+            [Types.STRING(), Types.LONG(), Types.STRING(), Types.STRING(), Types.INT()],
+        ),
     )
-    local = f"TO_TIMESTAMP(REPLACE(SUBSTRING({column}, 1, 19), 'T', ' '))"
-    return (
-        f"(CASE WHEN {local} IS NULL THEN TIMESTAMP '1970-01-01 00:00:00'"
-        f" ELSE TIMESTAMPADD(MINUTE, -{offset_minutes}, {local}) END)"
-    )
+    schema = (Schema.new_builder()
+              .column_by_expression("event_ts", "CAST(TO_TIMESTAMP_LTZ(event_ts_ms, 3) AS TIMESTAMP(3))")
+              .watermark("event_ts", f"event_ts - {watermark_interval}")
+              .build())
+    return t_env.from_data_stream(validated, schema)
 
 
 def hourly_select_sql(*, source: str, window_interval: str) -> str:
     """Event-time tumble, window dedup, window aggregate: silver.inventory_hourly rows.
 
     Every operator is append-only, so each closed window writes one row per
-    (product, store) to the append Iceberg sink. A retry carries the original
-    event_time, so its copies share a window; the first one is kept. A copy of
-    an event_id with a different event_time is a conflict, not a retry: Spark
-    flags it from Bronze, and its hour is provisional until then.
+    (product, store) to the append Iceberg sink. Deduplication keeps one row
+    per event ID per window and prefers the earliest event time. Identical
+    retries in a window therefore contribute once. Equal-time conflicts have
+    no guaranteed winner, and conflicts across windows can count in both
+    windows. Spark deduplicates globally, breaking event-time ties by Kafka
+    timestamp and transport coordinates.
     """
     return f"""
     WITH deduped AS (
@@ -234,8 +229,8 @@ def hourly_select_sql(*, source: str, window_interval: str) -> str:
       CAST(EXTRACT(HOUR FROM window_start) AS INT) AS snapshot_hour,
       product_id,
       store_id,
-      CAST(SUM(qty_delta) AS BIGINT) AS qty_delta_hour,
-      CAST(SUM(CASE WHEN qty_delta > 0 THEN qty_delta ELSE 0 END) AS BIGINT) AS qty_received_hour,
+      SUM(CAST(qty_delta AS BIGINT)) AS qty_delta_hour,
+      SUM(CASE WHEN qty_delta > 0 THEN CAST(qty_delta AS BIGINT) ELSE 0 END) AS qty_received_hour,
       FALSE AS is_estimated
     FROM deduped
     GROUP BY window_start, window_end, product_id, store_id

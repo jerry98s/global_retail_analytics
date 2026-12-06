@@ -267,3 +267,18 @@ def test_save_candidate_writes_the_scope_variable() -> None:
     assert save_baseline_candidate(result, var_set=var_set) is True
     assert _saved(store)["marketing.dim_customer"] == 1_050
     assert BASELINE_VAR_NAME not in store
+
+
+def test_held_inventory_retains_baseline_without_querying_pending_tables() -> None:
+    sales = "finance.fact_sales"
+    inventory = "finance.fact_inventory_snapshot"
+    var_get, var_set, store = _store()
+    store[baseline_var_name("finance")] = json.dumps({sales: 10, inventory: 20})
+    result = reconcile_gold_row_counts(
+        conn=_Conn({sales: 11}), var_get=var_get, var_set=var_set,
+        scope="finance", tables=[sales, inventory], held_tables=[inventory],
+        save_baseline=False,
+    )
+    assert result["blocked"] == []
+    assert set(result["deltas"]) == {sales}
+    assert result["baseline_candidate"] == {sales: 11, inventory: 20}

@@ -963,6 +963,29 @@ def _replay_result(replay_dir: Path) -> tuple[float, str] | None:
     return 1.0, f"{len(first)} tables matched"
 
 
+def record_pipeline_signal(
+    writer: MetadataWriter,
+    *,
+    execution_id: str,
+    name: str,
+    value: float,
+    detail: str | None,
+    measured_at: datetime | None = None,
+) -> None:
+    writer.execute(
+        "DELETE FROM meta.pipeline_signal WHERE execution_id = ? AND signal_name = ?",
+        (execution_id, name),
+    )
+    writer.execute(
+        """
+        INSERT INTO meta.pipeline_signal (
+            execution_id, signal_name, signal_value, detail, measured_at, collector_version
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (execution_id, name, value, detail, _iso(measured_at or utc_now()), COLLECTOR_VERSION),
+    )
+
+
 def record_pipeline_signals(
     writer: MetadataWriter,
     *,
@@ -980,7 +1003,7 @@ def record_pipeline_signals(
     exists. A metadata failure is the caller's concern. The CLI wraps this
     fail-open.
     """
-    measured = _iso(measured_at or utc_now())
+    measured = measured_at or utc_now()
     signals: list[tuple[str, float, str | None]] = []
     counts = identity_counts
     if counts is None and analytics_duckdb.is_file():
@@ -1009,17 +1032,8 @@ def record_pipeline_signals(
         signals.append(("replay_match", replay[0], replay[1]))
 
     for name, value, detail in signals:
-        writer.execute(
-            "DELETE FROM meta.pipeline_signal WHERE execution_id = ? AND signal_name = ?",
-            (execution_id, name),
-        )
-        writer.execute(
-            """
-            INSERT INTO meta.pipeline_signal (
-                execution_id, signal_name, signal_value, detail, measured_at, collector_version
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (execution_id, name, value, detail, measured, COLLECTOR_VERSION),
+        record_pipeline_signal(
+            writer, execution_id=execution_id, name=name, value=value, detail=detail, measured_at=measured,
         )
     return len(signals)
 

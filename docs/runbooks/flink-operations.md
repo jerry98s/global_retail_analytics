@@ -41,7 +41,19 @@ Applied by `_config.apply_state_config()` in each Flink job's `run()`.
 |---|---|---|
 | `table.exec.state.ttl` | `7 d` | `streaming/config/state.yaml` |
 
-A backstop for non-windowed state. `inventory_silver_job.py` dedups per event-time window (`ROW_NUMBER() OVER (PARTITION BY window_start, window_end, event_id ORDER BY event_ts)`, keep first) and then aggregates per window. Both are window operators: their state is freed when the window closes and every operator is append-only, which the append Iceberg sink needs. `tests/integration/verify_flink_inventory_dedup.py` runs the job's SQL in the Flink image and checks the plan and the rows.
+A backstop for non-windowed state. `inventory_silver_job.py` keeps one row per event ID within each open event-time window, preferring the earliest event timestamp. Identical retries within one window contribute once. Equal-timestamp conflicts have no guaranteed winner, and an ID with differing timestamps in separate windows can contribute to both. Spark deduplicates globally and breaks event-time ties by Kafka timestamp and transport coordinates. Flink emits each closed window as append-only output and frees its window state.
+
+Run the bounded regression from the repository root after building the local Flink image.
+
+```powershell
+docker run --rm `
+  --mount "type=bind,source=$($PWD.Path)/streaming,target=/opt/streaming,readonly" `
+  --mount "type=bind,source=$($PWD.Path)/spark/identity_resolution,target=/opt/inventory-contract,readonly" `
+  --mount "type=bind,source=$($PWD.Path)/tests,target=/opt/tests,readonly" `
+  retail-analytics/flink:1.17.1 python /opt/tests/integration/verify_flink_inventory_dedup.py
+```
+
+The expected result is four reference `INSERT` rows with hourly deltas `+5`, `-3`, `-2`, and `+3`, plus a separate overflow regression row for two movements totaling `4,294,967,294`. The Nov 21 event missing `scanner_id` would contribute `-8` in the permissive job. The regression requires it to be absent and checks the actual append-only plan. The bounded test flushes windows and leaves live watermark scheduling, Kafka offset commits, and Iceberg checkpoint recovery to a streaming integration run.
 
 ### 2.3 Checkpoint safeguards
 
@@ -198,9 +210,13 @@ when the Kafka brokers, either Iceberg warehouse, or `BRONZE_SOURCE_SYSTEM` is u
 Checkpoint objects under `flink/` never expire by S3 lifecycle: incremental RocksDB
 checkpoints keep referencing older shared files, and Flink prunes its own retained checkpoints.
 
+The inventory validation stage changes the job graph. Verify savepoint restore compatibility in an isolated environment before upgrading the live speed job. Record its consumer-group offsets, latest committed Iceberg snapshot ID, and latest available savepoint. After a successful restore, confirm that the next checkpoint commits and that the existing and new snapshot rows reconcile by window. If restore fails, keep the savepoint for rollback to the prior job graph and reconcile the offset and snapshot boundary before starting the new graph. Replaying already committed windows into an existing append sink can duplicate the provisional quantities. Test any rebuild into a separate Iceberg table and reconcile the handoff against the published canonical cutoff before changing the serving source.
+
 ### 7.2 Fault-tolerant parsing
 
-`json.ignore-parse-errors=true` is set on every Kafka source DDL. Malformed JSON rows are skipped (not crash the pipeline). Schema-violating rows (e.g. wrong `event_type`, missing required field) are routed to the per-topic DLQ Kafka topic for offline analysis — see `dlq.inventory.schema_violations` and `dlq.clickstream.schema_violations`.
+The Bronze job captures raw Kafka records, including malformed payloads and tombstones. The inventory speed job reads the same Kafka values as bytes and validates them before generating watermarks. Both the speed job and Spark use `spark/identity_resolution/event_contract.py`. The accepted inventory contract uses v2.x, UUID event IDs, store/product/scanner patterns, timezone-aware event times, known movement types, signed 32-bit JSON integer quantities, and a Boolean `is_late` when present. Spark records validation failures with their original transport coordinates in `silver.inventory_quarantine` during canonical processing. Invalid provisional events contribute neither stock movements nor event-time progress.
+
+Watermark progress comes from validated events in each downstream subtask. If a subtask reads several Kafka partitions, accepted events from a faster partition can advance its watermark while another partition lags. Canonical replay still checks every captured delivery against the pinned Bronze snapshot. Check accepted-event watermarks, Kafka lag, and Iceberg snapshot commits together when diagnosing stalled or incomplete provisional observations.
 
 ### 7.3 Core metrics alerting
 

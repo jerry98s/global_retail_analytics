@@ -12,8 +12,10 @@
 -- Closes P3.1 from docs/runbooks/dw-checklist-audit.md.
 --
 -- The grain is per product_id (ADR-016): product_key is the dim_product
--- version valid on the snapshot date, and the balance carries across
--- versions. A cluster created before product_id gets it at the next WAP
+-- version valid on the snapshot date or -1 for an unmapped catalog product.
+-- dbt checks the known keys. The sentinel has no dimension row and therefore
+-- cannot use a Redshift informational product foreign key. The balance carries
+-- across versions. A cluster created before product_id gets it at the next WAP
 -- publish; dbt empties and rebuilds the table once to fill it.
 
 CREATE TABLE IF NOT EXISTS finance.fact_inventory_snapshot (
@@ -23,12 +25,12 @@ CREATE TABLE IF NOT EXISTS finance.fact_inventory_snapshot (
   product_id           VARCHAR(64)  NOT NULL,
   store_key            BIGINT       NOT NULL,
   qty_delta_hour       BIGINT       NOT NULL,
+  movement_event_count BIGINT       NOT NULL,
   quantity_on_hand     BIGINT       NOT NULL,
   quantity_available   BIGINT       NOT NULL,
   is_estimated         BOOLEAN      NOT NULL,
   PRIMARY KEY (snapshot_date_key, snapshot_hour, product_id, store_key),
   FOREIGN KEY (snapshot_date_key) REFERENCES finance.dim_date(date_key),
-  FOREIGN KEY (product_key)       REFERENCES marketing.dim_product(product_key),
   FOREIGN KEY (store_key)         REFERENCES finance.dim_store(store_key)
 )
 DISTKEY (product_key)

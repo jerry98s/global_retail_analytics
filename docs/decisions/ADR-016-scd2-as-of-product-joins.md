@@ -39,8 +39,10 @@ and a category or cost change was attributed to sales made before it.
    keys delete+insert on `product_id` instead of `product_key` and rewrites
    hours whose as-of key changed. A pre-hook empties a table that lacks
    `product_id` once, and the fact rebuilds from `int_inventory_hourly`.
-   `inventory_daily_product_store` deletes rows whose `product_key` the fact
-   no longer has for that day.
+   When no catalog row exists, inventory keeps the natural product ID and
+   assigns `-1` until a catalog version can be resolved. The daily sparse
+   summary groups by natural ID and version, and deletes superseded version
+   rows during rekeying.
 5. **A blocking test proves it.** `facts_product_key_matches_as_of_version`
    fails the finance publish when any fact row carries a key other than the
    as-of version (`-1` only while the product is unpublished).
