@@ -44,7 +44,7 @@ import sys
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Iterable
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
 
 import structlog
@@ -122,17 +122,52 @@ def _manifest_files(iceberg_dir: Path, name: str) -> list[Path]:
     manifest = export_dir / _MANIFEST
     if not manifest.is_file():
         return []
+    return _manifest_entries(iceberg_dir, name, json.loads(manifest.read_text(encoding="utf-8"))["entries"])
+
+
+def _manifest_entries(iceberg_dir: Path, name: str, entries: list[dict],
+                      execution_id: str | None = None) -> list[Path]:
+    export_dir = iceberg_dir / _CONSUMER_ROOT / name
     marker = f"/{_CONSUMER_ROOT}/{name}/"
     files: list[Path] = []
-    for entry in json.loads(manifest.read_text(encoding="utf-8"))["entries"]:
-        url = entry["url"].replace("\\", "/")
+    for entry in entries:
+        url = unquote(entry["url"]).replace("\\", "/")
         if marker not in url:
-            raise ValueError(f"{manifest}: entry outside {marker}: {url}")
-        files.append(export_dir / url.split(marker, 1)[1])
+            raise ValueError(f"Export {name}: entry outside {marker}: {url}")
+        relative = url.split(marker, 1)[1].split("/")
+        if any(part in {"", ".", ".."} or ":" in part for part in relative):
+            raise ValueError(f"Export {name}: unsafe manifest entry: {url}")
+        if execution_id and (len(relative) != 2 or relative[0] != f"run={execution_id}"):
+            raise ValueError(f"Export {name}: entry does not belong to {execution_id}: {url}")
+        files.append(export_dir.joinpath(*relative))
     missing = [str(f) for f in files if not f.is_file()]
     if missing:
-        raise FileNotFoundError(f"{manifest} lists missing files: {missing}")
+        raise FileNotFoundError(f"Export {name} lists missing files: {missing}")
     return files
+
+
+def _pin_consumer_exports(iceberg_dir: Path) -> dict[str, list[Path]]:
+    """Resolve each independently owned Silver release exactly once."""
+    pinned = {}
+    for stream in ("inventory", "clickstream"):
+        pointer = iceberg_dir / _CONSUMER_ROOT / "releases" / f"{stream}.json"
+        names = {name for name in _EXPORTS if name.startswith("inventory_") == (stream == "inventory")}
+        if pointer.is_file():
+            release = json.loads(pointer.read_text(encoding="utf-8"))
+            execution_id, exports = release["execution_id"], release["exports"]
+            if not isinstance(execution_id, str) or not execution_id or names - exports.keys():
+                raise ValueError(f"Incomplete Silver release: {pointer}")
+            pinned.update({name: _manifest_entries(iceberg_dir, name, exports[name], execution_id) for name in names})
+        else:
+            for name in names:
+                files = _manifest_files(iceberg_dir, name)
+                # Legacy lake upgrade: a pre-registry export can be read, but a
+                # new attempt must finish the whole release before it can load.
+                if any((iceberg_dir / "execution_registry" / path.parent.name / "inputs.json").is_file()
+                       for path in files):
+                    raise ValueError(f"No complete {stream} Silver release for registered export {name}")
+                pinned[name] = files
+    return pinned
 
 
 def _latest_metadata(table_dir: Path) -> Path | None:
@@ -331,6 +366,7 @@ def load_all(
     else:
         sales = _glob_parquet(iceberg_dir, _POS_GLOB)
         returns = _glob_parquet(iceberg_dir, _POS_RETURNS_GLOB)
+    pinned_exports = _pin_consumer_exports(iceberg_dir)
     duckdb = _require_duckdb()
     duckdb_path.parent.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect(str(duckdb_path))
@@ -342,7 +378,7 @@ def load_all(
         )
         for name, schema in _EXPORTS.items():
             counts[f"{schema}.{name}"] = _load_table(
-                con, schema, name, _manifest_files(iceberg_dir, name), required=require_streams
+                con, schema, name, pinned_exports[name], required=require_streams
             )
         counts["bronze.pos_transactions"] = _load_table(
             con,

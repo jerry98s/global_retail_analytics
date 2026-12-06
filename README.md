@@ -193,6 +193,20 @@ idle during replay and run both passes on the same evaluation date.
 .\scripts\local\run_local_stack.ps1 -Task replay
 ```
 
+For historical Bronze replay, use a recorded Spark execution ID:
+
+```powershell
+.\scripts\local\run_local_stack.ps1 -Task historical -SparkRunMode replay -SparkReplayOfExecutionId <execution-id>
+```
+
+This pins the original Iceberg input and reuses the recorded inventory
+coverage. It writes isolated Spark outputs and never publishes Gold or
+advances the Kafka frontier. Unlike `-Task replay`, it does not depend on
+current Kafka offsets. See the [Bronze replay runbook](docs/runbooks/bronze-replay.md)
+for restatement, retention and recovery, and the
+[Glue migration runbook](docs/runbooks/iceberg-glue-migration.md) for the
+unexecuted cloud cutover.
+
 To watch an identity change move through the published graph, run the
 propagation demo with Kafka and Flink already up. It publishes an account and
 two cards as separate customers, then verifies the account to both cards and

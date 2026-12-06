@@ -81,8 +81,31 @@ replacement and monetary semantics.
 | `meta.layer_catalog` | Object registry (YAML-seeded) |
 | `meta.metric_catalog` | Metric definitions: operational from `metric_catalog.yml`, analytics from the dbt semantic layer |
 | `meta.pipeline_run` | One row per run/attempt |
+| `meta.pipeline_run_input` | Optional local projection of a pinned input version, one row per `(execution_id, input_role)` |
 | `meta.table_freshness` | Append-only row counts plus event, publication and coverage-cutoff times; the SLA uses the object's `freshness_basis` |
 | `meta.dq_check_result` | Append-only dbt / GE / reconciliation outcomes |
 | `meta.pipeline_signal` | Identity-change counts, quarantine rate and the latest replay result for one run |
 
 Writes are fail-open via `scripts/common/metadata_observer.py`.
+
+The immutable `<registry>/run=<id>/inputs.json` is authoritative for the
+attempt's inputs. The local command `import-run-inputs --manifest <path>`
+optionally projects its version-1 records into DuckDB without modifying the
+manifest or requiring a `meta.pipeline_run` row. The projection keeps the
+logical run/date, run mode and replay ancestry, dataset name and identity,
+version type and ID, and the snapshot commit, pin, and retention timestamps.
+A version ID is text, or `NULL` for an Iceberg table pinned before its first
+snapshot. Nested descriptors remain in the manifest.
+Repeated imports do not change existing rows; a conflicting row is logged and
+the first projection is kept. Missing projection rows do not imply missing
+pin evidence and must not be used to select replay inputs.
+
+`control.dataset_publication_history` is in the analytics database, not in
+`metadata`. It has one receipt per committed WAP scope: publication ID,
+scope sequence, prior publication ID, warehouse execution and idempotency
+key, publication time, and the published table set. When Finance publishes
+inventory, the same receipt records the Spark `inventory_run_id`, Bronze
+snapshot and coverage status/cutoff from the committed one-row control.
+POS provenance is present only when the POS control was in that publication.
+The history is not a warehouse time-travel store. The supported query path
+for the current inventory handoff remains `control.inventory_publication`.

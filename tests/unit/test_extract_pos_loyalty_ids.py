@@ -310,7 +310,9 @@ def test_identity_job_pins_the_manifest_before_it_writes() -> None:
     assert "pos-parquet-path" not in src
     assert "rglob" not in src
     assert "missing_loyalty_message" not in src
-    assert main.index("pin_loyalty(") < main.index("promote_events(")
+    assert main.index("pin_loyalty(") < main.index("_run(")
+    run = src.split("def _run(", 1)[1].split("def main()", 1)[0]
+    assert run.index('registry.write(run_id, "inputs"') < run.index("promote_events(")
     pin = src.split("def pin_loyalty(", 1)[1].split("def _file_bytes(", 1)[0]
     assert pin.count("_read_manifest(") == 1
     assert "verify_committed_files" in pin

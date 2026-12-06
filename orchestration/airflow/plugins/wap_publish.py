@@ -54,6 +54,9 @@ publish the set atomically. Delete + insert keeps the live table's OID, grants,
 owner and DIST/SORT keys; readers see the previous publish until COMMIT. The
 cost is one copy of each owned table per publish. Pending copies are dropped
 in a follow-up transaction so a drop failure cannot undo the publish.
+The live transaction also appends its receipt to
+``control.dataset_publication_history``. A retry resolves its receipt before
+looking for pending tables and never touches pending state.
 
 Columns follow the models' ``on_schema_change='append_new_columns'``: a column
 only pending has is added to live (``ALTER TABLE ... ADD COLUMN``, nullable)
@@ -83,9 +86,11 @@ and ``serving.*`` are views over live Gold, refreshed after publish.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
+import uuid
 from typing import Any
 
 log = logging.getLogger(__name__)
@@ -149,6 +154,48 @@ WAP_SCOPES: dict[str, list[tuple[str, str]]] = {
     "catalog": DIM_PRODUCT_TABLES,
 }
 
+_HISTORY_TABLE = "dataset_publication_history"
+_HISTORY = f"control.{_HISTORY_TABLE}"
+# Only controls in the actual publish set contribute provenance. In particular,
+# a POS-only publication must not misattribute the last live inventory release.
+_CONTROL_PROVENANCE = {
+    ("control", "pos_financial_publication"): (
+        "finance_release_id", "source_delivery_id", "coverage_through_date_key",
+    ),
+    ("control", "inventory_publication"): (
+        "inventory_run_id", "bronze_snapshot_id", "closed_hour_exclusive",
+        "coverage_status", "incomplete_partitions",
+    ),
+}
+_PROVENANCE_COLUMNS = tuple(column for columns in _CONTROL_PROVENANCE.values() for column in columns)
+_RECEIPT_COLUMNS = (
+    "scope", "execution_id", "idempotency_key", "publication_id",
+    "prior_publication_id", "publication_sequence", "published_at", "published_tables",
+    *_PROVENANCE_COLUMNS,
+)
+_HISTORY_DDL = f"""
+    CREATE TABLE IF NOT EXISTS {_HISTORY} (
+        scope VARCHAR(64) NOT NULL,
+        execution_id VARCHAR(512) NOT NULL,
+        idempotency_key VARCHAR(512) NOT NULL,
+        publication_id VARCHAR(36) NOT NULL PRIMARY KEY,
+        prior_publication_id VARCHAR(36),
+        publication_sequence BIGINT NOT NULL,
+        published_at TIMESTAMP NOT NULL,
+        published_tables VARCHAR(65535) NOT NULL,
+        finance_release_id VARCHAR(64),
+        source_delivery_id VARCHAR(128),
+        coverage_through_date_key INTEGER,
+        inventory_run_id VARCHAR(256),
+        bronze_snapshot_id BIGINT,
+        closed_hour_exclusive INTEGER,
+        coverage_status VARCHAR(32),
+        incomplete_partitions INTEGER,
+        UNIQUE (scope, idempotency_key),
+        UNIQUE (scope, publication_sequence)
+    )
+"""
+
 
 def _pending_schema(schema: str) -> str:
     return f"{schema}_pending"
@@ -204,14 +251,15 @@ def build_publish_statements(
     return [*create, f"INSERT INTO {live_fqn} ({cols}) SELECT {cols} FROM {pending_fqn}"]
 
 
-def _query(conn: Any, sql: str, params: tuple[str, ...], dialect: str) -> list[tuple[Any, ...]]:
+def _query(conn: Any, sql: str, params: tuple[Any, ...], dialect: str) -> list[tuple[Any, ...]]:
     if dialect == "duckdb":
         return conn.execute(sql.replace("%s", "?"), list(params)).fetchall()
     cur = conn.cursor()
-    cur.execute(sql, params)
-    rows = cur.fetchall()
-    cur.close()
-    return list(rows)
+    try:
+        cur.execute(sql, params)
+        return list(cur.fetchall())
+    finally:
+        cur.close()
 
 
 def _table_exists(conn: Any, schema: str, table: str, dialect: str) -> bool:
@@ -258,13 +306,18 @@ def _column_types(conn: Any, schema: str, table: str, dialect: str) -> dict[str,
     return types
 
 
-def _exec(conn: Any, sql: str, dialect: str) -> None:
+def _exec(conn: Any, sql: str, dialect: str, params: tuple[Any, ...] = ()) -> None:
     if dialect == "duckdb":
-        conn.execute(sql)
+        conn.execute(sql.replace("%s", "?"), list(params))
     else:
         cur = conn.cursor()
-        cur.execute(sql)
-        cur.close()
+        try:
+            if params:
+                cur.execute(sql, params)
+            else:
+                cur.execute(sql)
+        finally:
+            cur.close()
 
 
 def _begin(conn: Any, dialect: str) -> None:
@@ -287,6 +340,15 @@ def _rollback(conn: Any, dialect: str) -> None:
         _exec(conn, "ROLLBACK", dialect)
     else:
         conn.rollback()
+
+
+def _rollback_after_error(conn: Any, dialect: str) -> None:
+    # A connection loss during COMMIT may mean the server already committed.
+    # Preserve the original error so the caller can retry with the same key.
+    try:
+        _rollback(conn, dialect)
+    except Exception:  # noqa: BLE001
+        log.warning("WAP could not roll back failed transaction", exc_info=True)
 
 
 def clone_live_to_pending(
@@ -347,23 +409,152 @@ def clone_live_to_pending(
     return {"cloned": cloned, "skipped": skipped, "count": len(cloned)}
 
 
-def publish_gold(
+def _publication_scope(tables: set[tuple[str, str]]) -> str:
+    for scope, owned in WAP_SCOPES.items():
+        if tables == set(owned):
+            return scope
+    if tables == set(FINANCE_SUMMARY_TABLES) - set(FINANCE_INVENTORY_TABLES):
+        return "finance"
+    if tables == set(WAP_TABLES):
+        return "all"
+    # Preserve direct callers publishing ad-hoc sets without linking unrelated
+    # releases under a single generic scope.
+    digest = hashlib.sha256(json.dumps(sorted(tables)).encode()).hexdigest()[:32]
+    return f"custom:{digest}"
+
+
+def _validate_id(name: str, value: str, limit: int) -> None:
+    if not isinstance(value, str) or not value.strip() or "\0" in value or len(value.encode()) > limit:
+        raise ValueError(f"{name} must be a nonblank string of at most {limit} UTF-8 bytes")
+
+
+def _ensure_history(conn: Any, dialect: str) -> None:
+    if not _table_exists(conn, "control", _HISTORY_TABLE, dialect):
+        if not _query(
+            conn, "SELECT 1 FROM information_schema.schemata WHERE schema_name = %s",
+            ("control",), dialect,
+        ):
+            _exec(conn, "CREATE SCHEMA IF NOT EXISTS control", dialect)
+        _exec(conn, _HISTORY_DDL, dialect)
+
+
+def _read_receipt(conn: Any, scope: str, key: str, dialect: str) -> dict[str, Any] | None:
+    rows = _query(
+        conn,
+        f"SELECT {', '.join(_RECEIPT_COLUMNS)} FROM {_HISTORY} "
+        "WHERE scope = %s AND idempotency_key = %s LIMIT 2",
+        (scope, key),
+        dialect,
+    )
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise RuntimeError(f"WAP publication history has duplicate receipts for scope {scope!r}")
+    receipt = dict(zip(_RECEIPT_COLUMNS, rows[0], strict=True))
+    receipt["published_at"] = receipt["published_at"].isoformat()
+    published = json.loads(receipt.pop("published_tables"))
+    return {**receipt, "published": published, "count": len(published)}
+
+
+def get_committed_publication(
+    conn: Any, scope: str, idempotency_key: str, *, dialect: str = "redshift",
+) -> dict[str, Any] | None:
+    """Look up a durable receipt without touching pending tables or creating history.
+
+    A Redshift caller owns the read transaction; use a fresh connection for
+    each lookup or end the transaction before polling again.
+    """
+    _validate_id("scope", scope, 64)
+    _validate_id("idempotency_key", idempotency_key, 512)
+    if not _table_exists(conn, "control", _HISTORY_TABLE, dialect):
+        return None
+    return _read_receipt(conn, scope, idempotency_key, dialect)
+
+
+def _verify_audited_counts(
     conn: Any,
     tables: list[tuple[str, str]],
-    *,
-    dialect: str = "redshift",
+    scope: str,
+    audit_result: dict[str, Any],
+    dialect: str,
+) -> None:
+    deltas = audit_result.get("deltas")
+    if (
+        audit_result.get("scope") != scope
+        or audit_result.get("blocked") != []
+        or not isinstance(deltas, dict)
+        or deltas.keys() != {f"{schema}.{table}" for schema, table in tables}
+    ):
+        raise RuntimeError("WAP publish aborted: row-count audit did not pass for the exact publication set")
+    for schema, table in tables:
+        live_fqn = f"{schema}.{table}"
+        delta = deltas[live_fqn]
+        expected = delta.get("current") if isinstance(delta, dict) else None
+        if type(expected) is not int or expected < 0:
+            raise RuntimeError(f"WAP publish aborted: invalid audited row count for {live_fqn}")
+        count = _query(conn, f"SELECT COUNT(*) FROM {_pending_schema(schema)}.{table}", (), dialect)[0][0]
+        if count != expected:
+            raise RuntimeError(
+                f"WAP publish aborted: {live_fqn} has {count} pending rows; audit counted {expected}"
+            )
+
+
+def _live_provenance(
+    conn: Any, published_columns: dict[tuple[str, str], list[str]], dialect: str,
 ) -> dict[str, Any]:
-    """Replace live Gold rows with the audited pending rows.
+    provenance: dict[str, Any] = dict.fromkeys(_PROVENANCE_COLUMNS)
+    for (schema, table), fields in _CONTROL_PROVENANCE.items():
+        if (schema, table) not in published_columns:
+            continue
+        available = [field for field in fields if field in published_columns[(schema, table)]]
+        # Older control tables may not yet have every provenance column.
+        rows = _query(conn, f"SELECT {', '.join(available) or '1'} FROM {schema}.{table} LIMIT 2", (), dialect)
+        if len(rows) != 1:
+            raise RuntimeError(f"WAP publish aborted: {schema}.{table} must have exactly one row")
+        if available:
+            provenance.update(zip(available, rows[0], strict=True))
+    return provenance
 
-    ``conn`` is a ``redshift_connector`` connection (cloud) or a ``duckdb``
-    connection (local).
 
-    Raises before any write if a pending table is missing or lacks a live
-    column. Columns only pending has are added to live in the same transaction.
-    A missing live table is the first-ever publish and is created from the
-    pending definition. The whole owned set commits once, so a failure on a
-    later table leaves every live table on the previous publish.
-    """
+def _append_receipt(
+    conn: Any,
+    *,
+    scope: str,
+    execution_id: str,
+    key: str,
+    published: list[str],
+    clock: str,
+    provenance: dict[str, Any],
+    dialect: str,
+) -> dict[str, Any]:
+    prior = _query(
+        conn,
+        f"SELECT publication_id, publication_sequence FROM {_HISTORY} "
+        "WHERE scope = %s ORDER BY publication_sequence DESC LIMIT 1",
+        (scope,),
+        dialect,
+    )
+    prior_id, prior_sequence = prior[0] if prior else (None, 0)
+    values = (
+        scope, execution_id, key, str(uuid.uuid4()), prior_id, prior_sequence + 1,
+        json.dumps(published), *(provenance[column] for column in _PROVENANCE_COLUMNS),
+    )
+    placeholders = ", ".join(["%s"] * 6 + [clock] + ["%s"] * (len(values) - 6))
+    _exec(
+        conn,
+        f"INSERT INTO {_HISTORY} ({', '.join(_RECEIPT_COLUMNS)}) VALUES ({placeholders})",
+        dialect,
+        values,
+    )
+    receipt = _read_receipt(conn, scope, key, dialect)
+    if receipt is None:
+        raise RuntimeError("WAP publish aborted: inserted receipt was not found")
+    return receipt
+
+
+def _plan_publication(
+    conn: Any, tables: list[tuple[str, str]], dialect: str,
+) -> list[tuple[str, str, bool, list[str], list[tuple[str, str]]]]:
     missing = [
         f"{_pending_schema(schema)}.{table}"
         for schema, table in tables
@@ -396,15 +587,83 @@ def publish_gold(
             "WAP publish aborted: pending columns differ from live; migrate the live "
             "DDL first: " + "; ".join(drift)
         )
+    return plan
 
-    published: list[str] = []
+
+def publish_gold(
+    conn: Any,
+    tables: list[tuple[str, str]],
+    *,
+    dialect: str = "redshift",
+    scope: str | None = None,
+    execution_id: str | None = None,
+    idempotency_key: str | None = None,
+    audit_result: dict[str, Any] | None = None,
+    expected_source_delivery_id: str | None = None,
+) -> dict[str, Any]:
+    """Replace live Gold rows and record the receipt in one transaction.
+
+    Use a dedicated warehouse connection with the pending build already
+    committed. Redshift connections must have autocommit disabled.
+
+    The pending tables must hold all live columns. If supplied, ``audit_result``
+    binds the publication set and pending row counts (not row contents) to the
+    row-count reconciliation gate. Only published controls supply provenance.
+
+    Reuse ``idempotency_key`` within ``scope`` to recover the same receipt
+    after an ambiguous commit. An execution ID, when supplied, doubles as the
+    key by default. Calls with neither ID deliberately create new releases.
+    """
+    if dialect not in {"duckdb", "redshift"}:
+        raise ValueError(f"Unsupported WAP dialect: {dialect!r}")
+    if dialect == "redshift" and getattr(conn, "autocommit", False):
+        raise ValueError("WAP requires a Redshift connection with autocommit disabled")
+    table_set = set(tables)
+    if not tables or len(tables) != len(table_set) or ("control", _HISTORY_TABLE) in table_set:
+        raise ValueError("WAP requires a nonempty, duplicate-free table set without the history table")
+    scope = _publication_scope(table_set) if scope is None else scope
+    _validate_id("scope", scope, 64)
+    key = idempotency_key
+    if key is None:
+        key = execution_id if execution_id is not None else str(uuid.uuid4())
+    _validate_id("idempotency_key", key, 512)
+    if execution_id is not None:
+        _validate_id("execution_id", execution_id, 512)
+    published = [f"{schema}.{table}" for schema, table in tables]
+    # Both functions are transaction-stable: a new control row and its
+    # history receipt carry the same publication timestamp.
+    clock = "CAST(current_timestamp AS TIMESTAMP)" if dialect == "duckdb" else "SYSDATE"
     _begin(conn, dialect)
     try:
+        if dialect == "duckdb":
+            _ensure_history(conn, dialect)
+        else:
+            # Bootstrap separately, so a first-ever table creation is visible
+            # to LOCK and no catalog or history reads precede it in this tx.
+            _ensure_history(conn, dialect)
+            _commit(conn, dialect)
+            # Redshift unique constraints are informational. Serialize WAP
+            # writers before receipt lookup and prior-sequence calculation.
+            _exec(conn, f"LOCK TABLE {_HISTORY}", dialect)
+        receipt = _read_receipt(conn, scope, key, dialect)
+        if receipt is not None:
+            if set(receipt["published"]) != set(published) or (
+                execution_id is not None and receipt["execution_id"] != execution_id
+            ):
+                raise ValueError("WAP idempotency key already committed for a different execution or table set")
+            if expected_source_delivery_id is not None and receipt["source_delivery_id"] != expected_source_delivery_id:
+                raise ValueError("WAP idempotency key already committed for a different POS delivery")
+            _commit(conn, dialect)
+            return {**receipt, "replayed": True}
+
+        plan = _plan_publication(conn, tables, dialect)
+        if audit_result is not None:
+            _verify_audited_counts(conn, tables, scope, audit_result, dialect)
         for schema, table, live_exists, columns, added in plan:
-            if schema == "control" and table in {"pos_financial_publication", "inventory_publication"}:
+            if (schema, table) in _CONTROL_PROVENANCE:
                 _exec(
                     conn,
-                    f"UPDATE control_pending.{table} SET published_at = current_timestamp",
+                    f"UPDATE control_pending.{table} SET published_at = {clock}",
                     dialect,
                 )
             if added:
@@ -414,10 +673,18 @@ def publish_gold(
                 add_columns=added,
             ):
                 _exec(conn, sql, dialect)
-            published.append(f"{schema}.{table}")
+        provenance = _live_provenance(
+            conn, {(schema, table): cols for schema, table, _, cols, _ in plan}, dialect,
+        )
+        if expected_source_delivery_id is not None and provenance["source_delivery_id"] != expected_source_delivery_id:
+            raise RuntimeError("WAP publish aborted: POS candidate does not match the pinned delivery")
+        receipt = _append_receipt(
+            conn, scope=scope, execution_id=key if execution_id is None else execution_id,
+            key=key, published=published, clock=clock, provenance=provenance, dialect=dialect,
+        )
         _commit(conn, dialect)
     except Exception:
-        _rollback(conn, dialect)
+        _rollback_after_error(conn, dialect)
         raise
 
     # Separate transaction: the publish is already durable, so failing to drop
@@ -428,13 +695,13 @@ def publish_gold(
             _exec(conn, f"DROP TABLE IF EXISTS {_pending_schema(schema)}.{table}", dialect)
         _commit(conn, dialect)
     except Exception as exc:  # noqa: BLE001
-        _rollback(conn, dialect)
+        _rollback_after_error(conn, dialect)
         log.warning("WAP published %s but could not drop pending copies: %s", published, exc)
 
     for schema, table, live_exists, *_ in plan:
         log.info("WAP published %s.%s (live existed: %s)", schema, table, live_exists)
 
-    return {"published": published, "count": len(published)}
+    return {**receipt, "replayed": False}
 
 
 def _connect_redshift() -> Any:
@@ -469,7 +736,9 @@ def _connect_redshift_env() -> Any:
     )
 
 
-def run_cli(phase: str, scope: str) -> dict[str, Any]:
+def run_cli(
+    phase: str, scope: str, *, execution_id: str | None = None, idempotency_key: str | None = None,
+) -> dict[str, Any]:
     """Run one WAP phase from a laptop using the canonical ownership sets."""
     if phase not in {"clone", "publish"}:
         raise ValueError(f"Unsupported WAP phase: {phase}")
@@ -480,7 +749,10 @@ def run_cli(phase: str, scope: str) -> dict[str, Any]:
     try:
         if phase == "clone":
             return clone_live_to_pending(conn, WAP_SCOPES[scope], dialect="redshift")
-        return publish_gold(conn, WAP_SCOPES[scope], dialect="redshift")
+        return publish_gold(
+            conn, WAP_SCOPES[scope], scope=scope, execution_id=execution_id,
+            idempotency_key=idempotency_key,
+        )
     finally:
         conn.close()
 
@@ -491,13 +763,21 @@ def main() -> None:
     )
     parser.add_argument("phase", choices=("clone", "publish"))
     parser.add_argument("scope", choices=tuple(WAP_SCOPES))
+    parser.add_argument("--execution-id", help="Execution identifier for publish (also the default retry key)")
+    parser.add_argument("--idempotency-key", help="Reuse a publish key to recover its durable receipt")
     args = parser.parse_args()
-    print(json.dumps(run_cli(args.phase, args.scope), sort_keys=True))
+    if args.phase == "clone" and (args.execution_id is not None or args.idempotency_key is not None):
+        parser.error("--execution-id and --idempotency-key apply only to publish")
+    print(json.dumps(run_cli(
+        args.phase, args.scope, execution_id=args.execution_id, idempotency_key=args.idempotency_key,
+    ), sort_keys=True))
 
 
 def _airflow_entrypoint(
     tables: list[tuple[str, str]],
     phase: str,
+    *,
+    scope: str | None = None,
     **context: Any,
 ) -> dict[str, Any]:
     """Airflow PythonOperator entrypoint for the clone and publish phases.
@@ -511,7 +791,20 @@ def _airflow_entrypoint(
         if phase == "clone":
             result = clone_live_to_pending(conn, tables, dialect="redshift")
         else:
-            result = publish_gold(conn, tables, dialect="redshift")
+            if __package__:
+                from .metadata_airflow import execution_id_for_context
+            else:
+                from metadata_airflow import execution_id_for_context
+
+            ti = context["ti"]
+            execution_id = execution_id_for_context(context)
+            audit_result = ti.xcom_pull(task_ids="row_count_reconciliation") or {}
+            delivery = ti.xcom_pull(task_ids="pin_pos_delivery") if scope == "finance" else None
+            expected_source_delivery_id = json.loads(delivery)["run_id"] if delivery is not None else None
+            result = publish_gold(
+                conn, tables, scope=scope, execution_id=execution_id, audit_result=audit_result,
+                expected_source_delivery_id=expected_source_delivery_id,
+            )
     finally:
         conn.close()
 
@@ -568,15 +861,15 @@ def clone_dim_product_task(**context: Any) -> dict[str, Any]:
 
 
 def publish_finance_summary_task(inventory_outcome: str | None = None, **context: Any) -> dict[str, Any]:
-    return _airflow_entrypoint(finance_publication_tables(inventory_outcome), "publish", **context)
+    return _airflow_entrypoint(finance_publication_tables(inventory_outcome), "publish", scope="finance", **context)
 
 
 def publish_marketing_task(**context: Any) -> dict[str, Any]:
-    return _airflow_entrypoint(MARKETING_TABLES, "publish", **context)
+    return _airflow_entrypoint(MARKETING_TABLES, "publish", scope="marketing", **context)
 
 
 def publish_dim_product_task(**context: Any) -> dict[str, Any]:
-    return _airflow_entrypoint(DIM_PRODUCT_TABLES, "publish", **context)
+    return _airflow_entrypoint(DIM_PRODUCT_TABLES, "publish", scope="catalog", **context)
 
 
 def require_publish_succeeded(publish_task_id: str, **context: Any) -> str:

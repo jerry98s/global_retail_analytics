@@ -205,11 +205,17 @@ flowchart LR
 
 
 
-**Bronze:** Raw, append-only, schema-on-read. Full fidelity. Iceberg on S3.
-
-Invalid clickstream rows route to Kafka DLQ topics (see `clickstream_bronze_job.py`).
-
-Retention: 90 days Standard, 1yr IA, 3yr+ Glacier via Intelligent-Tiering.
+**Bronze:** Flink appends raw bytes and Kafka transport metadata to Iceberg
+`bronze.inventory_records` and `bronze.clickstream_records`. Invalid and
+duplicate deliveries remain available for canonical classification. The UTC
+`ingestion_date` partition identifies arrival, not business date. Local
+storage is HadoopCatalog on a filesystem. AWS currently uses S3-backed
+HadoopCatalog for these tables; the Glue cutover requires verification.
+Flink checkpoints track source and sink progress; an Iceberg snapshot is one
+committed table version. Spark records its selected version before reading.
+See [ADR-019](docs/decisions/ADR-019-bronze-input-lineage.md) for run lineage,
+isolated replay and retention. Snapshot expiration and raw-event retention are
+separate policies.
 
 
 
@@ -231,7 +237,8 @@ date and its files with integrity metadata.
 Only verified account-to-loyalty logins merge customers; devices never do
 (ADR-003).
 
-Clickstream has no separate silver table — bronze feeds dbt directly.
+Spark builds canonical `silver.clickstream_events` and quarantine from the
+pinned raw clickstream snapshot. dbt consumes canonical Silver exports.
 
 
 
@@ -240,7 +247,8 @@ Clickstream has no separate silver table — bronze feeds dbt directly.
 via Spectrum over S3). Finance on **daily** batch; Customer 360 on **hourly** batch.
 Gold marts ship with Write-Audit-Publish ([ADR-009](docs/decisions/ADR-009-write-audit-publish.md)):
 live Gold is cloned into the appropriate pending schemas. dbt builds and audits
-the candidates, and one transaction publishes the owning DAG's tables.
+the candidates, and one transaction publishes the owning DAG's tables and
+records a receipt in `control.dataset_publication_history`.
 The daily Finance publish includes the sales and returns facts, their
 loyalty-level daily aggregates and `control.pos_financial_publication`.
 The hourly Marketing transform reads the committed finance release and remaps
@@ -331,7 +339,7 @@ Full rationale per decision: see `docs/decisions/` ADRs.
 
 | Inventory → Dashboard | Batch (daily/hourly Gold) | App Runner → Redshift `fact_inventory_snapshot` |
 
-| Clickstream → Bronze | < 30 seconds | Flink continuous → Iceberg + DLQ |
+| Clickstream → Bronze | < 30 seconds | Flink continuous → raw Iceberg |
 
 | POS → Gold (fact_sales) | T + 8 hours | `warehouse_daily_batch_pipeline` → dbt |
 

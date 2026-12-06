@@ -147,6 +147,18 @@ services:
       PYSPARK_PYTHON: python3
       PYTHONPATH: /opt/graphframes-python
       SPARK_MODE: ${SPARK_MODE:-all}
+      SPARK_RUN_MODE: ${SPARK_RUN_MODE:-scheduled}
+      SPARK_REPLAY_OF_EXECUTION_ID: ${SPARK_REPLAY_OF_EXECUTION_ID:-}
+      SPARK_EXECUTION_ID: ${SPARK_EXECUTION_ID:-}
+      SPARK_LOGICAL_RUN_ID: ${SPARK_LOGICAL_RUN_ID:-}
+      SPARK_LOGICAL_DATE: ${SPARK_LOGICAL_DATE:-}
+      SPARK_BUSINESS_DATE_FROM: ${SPARK_BUSINESS_DATE_FROM:-}
+      SPARK_BUSINESS_DATE_TO: ${SPARK_BUSINESS_DATE_TO:-}
+      SPARK_INVENTORY_SNAPSHOT_ID: ${SPARK_INVENTORY_SNAPSHOT_ID:-}
+      SPARK_INVENTORY_SNAPSHOT_REF: ${SPARK_INVENTORY_SNAPSHOT_REF:-}
+      SPARK_CLICKSTREAM_SNAPSHOT_ID: ${SPARK_CLICKSTREAM_SNAPSHOT_ID:-}
+      SPARK_CLICKSTREAM_SNAPSHOT_REF: ${SPARK_CLICKSTREAM_SNAPSHOT_REF:-}
+      SPARK_GIT_SHA: ${SPARK_GIT_SHA:-}
       KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}
       ACKNOWLEDGE_KAFKA_LOSS: ${ACKNOWLEDGE_KAFKA_LOSS:-}
     volumes:
@@ -156,19 +168,42 @@ services:
     entrypoint: ["/bin/bash", "-lc"]
     command:
       - |
-        mkdir -p /tmp/graphframes-checkpoints /tmp/iceberg
+        set -e
+        run_mode="$${SPARK_RUN_MODE:-scheduled}"
+        spark_args=()
+        add_option() {
+          if [[ -n "$$2" ]]; then spark_args+=("$$1=$$2"); fi
+        }
+        add_option --replay-of-execution-id "$$SPARK_REPLAY_OF_EXECUTION_ID"
+        add_option --execution-id "$$SPARK_EXECUTION_ID"
+        add_option --logical-run-id "$$SPARK_LOGICAL_RUN_ID"
+        add_option --logical-date "$$SPARK_LOGICAL_DATE"
+        add_option --business-date-from "$$SPARK_BUSINESS_DATE_FROM"
+        add_option --business-date-to "$$SPARK_BUSINESS_DATE_TO"
+        add_option --inventory-snapshot-id "$$SPARK_INVENTORY_SNAPSHOT_ID"
+        add_option --inventory-snapshot-ref "$$SPARK_INVENTORY_SNAPSHOT_REF"
+        add_option --clickstream-snapshot-id "$$SPARK_CLICKSTREAM_SNAPSHOT_ID"
+        add_option --clickstream-snapshot-ref "$$SPARK_CLICKSTREAM_SNAPSHOT_REF"
+        add_option --git-sha "$$SPARK_GIT_SHA"
+        spark_packages=()
+        if [[ "$$run_mode" == scheduled ]]; then
+          mkdir -p /tmp/graphframes-checkpoints /tmp/iceberg
+          spark_packages=(--packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.4.1)
+          add_option --kafka-bootstrap-servers "$${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}"
+          add_option --acknowledge-kafka-loss "$$ACKNOWLEDGE_KAFKA_LOSS"
+          add_option --checkpoint-dir /tmp/graphframes-checkpoints
+        fi
         exec /opt/spark/bin/spark-submit \
           --master local[*] \
-          --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.4.1 \
-          --py-files graph_logic.py,canonical_events.py,consumer_exports.py,event_contract.py,kafka_frontier.py,pos_loyalty.py \
+          "$${spark_packages[@]}" \
+          --py-files graph_logic.py,canonical_events.py,consumer_exports.py,event_contract.py,kafka_frontier.py,pos_loyalty.py,execution_manifest.py,replay_inputs.py,snapshot_lineage.py \
           identity_resolution_job.py --local \
           --mode "$${SPARK_MODE:-all}" \
-          --kafka-bootstrap-servers "$${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}" \
-          --acknowledge-kafka-loss "$${ACKNOWLEDGE_KAFKA_LOSS:-}" \
+          --run-mode "$$run_mode" \
           --bronze-warehouse file:///tmp/iceberg \
           --silver-warehouse file:///tmp/iceberg \
           --pos-loyalty-path /tmp/iceberg/bronze/pos_loyalty_ids \
-          --checkpoint-dir /tmp/graphframes-checkpoints
+          "$${spark_args[@]}"
 
 volumes:
   flink-checkpoints:

@@ -1,6 +1,16 @@
 import json
+import shlex
+from pathlib import Path, PurePosixPath
 
-from scripts.local.benchmark_identity import parse_cpu_percent, parse_mem_usage, parse_stages
+import pytest
+
+from scripts.local.benchmark_identity import (
+    _identity_command,
+    _manifest_files,
+    parse_cpu_percent,
+    parse_mem_usage,
+    parse_stages,
+)
 from spark.identity_resolution.scale_ids import (
     remap_clickstream,
     remap_event,
@@ -73,3 +83,38 @@ def test_stage_lines_parse_with_a_log_prefix() -> None:
     stages = parse_stages(log)
     assert stages["inventory_promote"]["seconds"] == 1.5
     assert stages["inventory_promote"]["input_bytes"] == 10
+
+
+def test_benchmark_submits_all_workloads_as_an_isolated_full_rebuild() -> None:
+    warehouse = PurePosixPath("/tmp/benchmark/scale-5")
+    args = shlex.split(_identity_command(warehouse, "2g", "benchmark-build"))
+    assert args[args.index("--mode") + 1] == "all"
+    assert args[args.index("--run-mode") + 1] == "full_rebuild"
+    assert args[args.index("--execution-id") + 1] == "benchmark-build"
+    assert args[args.index("--bronze-warehouse") + 1] == f"file://{warehouse}"
+    assert args[args.index("--silver-warehouse") + 1] == f"file://{warehouse}"
+    assert {"execution_manifest.py", "replay_inputs.py", "snapshot_lineage.py"} <= set(
+        args[args.index("--py-files") + 1].split(","),
+    )
+    assert "--kafka-bootstrap-servers" not in args
+
+
+def test_benchmark_reads_only_exports_listed_in_the_current_attempt_manifest(tmp_path: Path) -> None:
+    exports = PurePosixPath("/tmp/benchmark/scale-5/historical_runs/run=benchmark-build/exports")
+    name = "identity_edges"
+    base = tmp_path / name
+    part = base / "run=benchmark-build" / "part-0.parquet"
+    part.parent.mkdir(parents=True)
+    part.touch()
+    (part.parent / "unlisted.parquet").touch()
+    manifest = base / "manifest"
+    manifest.write_text(json.dumps({"entries": [
+        {"url": f"file:{exports}/{name}/run=benchmark-build/part-0.parquet"},
+    ]}), encoding="utf-8")
+    assert _manifest_files(tmp_path, exports, name) == [part]
+
+    manifest.write_text(json.dumps({"entries": [
+        {"url": f"file:/tmp/benchmark/scale-5/consumer_current/{name}/run=old/part-0.parquet"},
+    ]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="outside this attempt"):
+        _manifest_files(tmp_path, exports, name)

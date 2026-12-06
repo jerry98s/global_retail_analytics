@@ -1,6 +1,18 @@
+<#
+.SYNOPSIS
+Run the local retail analytics stack or an isolated historical Spark attempt.
+.DESCRIPTION
+-Task replay is the existing Spark/dbt repeatability check against pending Gold.
+-Task historical submits Spark only; it does not reconcile the live inventory
+frontier, run dbt, or publish Gold.
+.EXAMPLE
+.\scripts\local\run_local_stack.ps1 -Task historical -SparkRunMode replay -SparkReplayOfExecutionId original-attempt
+.EXAMPLE
+.\scripts\local\run_local_stack.ps1 -Task historical -SparkRunMode restate -SparkMode inventory -SparkBusinessDateFrom 2026-11-30 -SparkBusinessDateTo 2026-12-01
+#>
 param(
     [Parameter(Mandatory = $false)]
-    [ValidateSet("up", "topics", "simulate", "flink", "flink-stop", "pos-parquet", "spark", "load-duckdb", "dbt", "quality", "replay", "all")]
+    [ValidateSet("up", "topics", "simulate", "flink", "flink-stop", "pos-parquet", "spark", "load-duckdb", "dbt", "quality", "replay", "historical", "all")]
     [string]$Task = "all",
     [Parameter(Mandatory = $false)]
     [ValidateRange(100, 100000)]
@@ -52,7 +64,22 @@ param(
     # captured them (the Spark log names them). This run accepts the loss so
     # the cutoff can advance; leave empty otherwise.
     [Parameter(Mandatory = $false)]
-    [int[]]$AcknowledgeKafkaLoss = @()
+    [int[]]$AcknowledgeKafkaLoss = @(),
+    # -Task historical only. This submits Spark to an isolated execution
+    # directory; -Task replay is the existing Spark/dbt repeatability check.
+    [ValidateSet("replay", "restate", "full_rebuild")]
+    [string]$SparkRunMode,
+    [string]$SparkReplayOfExecutionId,
+    [string]$SparkExecutionId,
+    [string]$SparkLogicalRunId,
+    [string]$SparkLogicalDate,
+    [string]$SparkBusinessDateFrom,
+    [string]$SparkBusinessDateTo,
+    [string]$SparkInventorySnapshotId,
+    [string]$SparkInventorySnapshotRef,
+    [string]$SparkClickstreamSnapshotId,
+    [string]$SparkClickstreamSnapshotRef,
+    [string]$SparkGitSha
 )
 
 $ErrorActionPreference = "Stop"
@@ -507,10 +534,62 @@ function Invoke-LoadDuckdb {
     Invoke-ProjectPython @loadArgs
 }
 
-# ADR-010: run the GraphFrames identity job in the local Spark image
-# (infra/docker/spark) against .local/iceberg. Same job code as the EMR
-# step. No host Spark/JDK. The dbt iceberg task still seeds the fixture if
-# this output is missing (e.g. skipped -Task spark).
+# ADR-010: use the same job as EMR, in the local Spark image.
+function Invoke-SparkContainerLocal {
+    param([hashtable]$SparkEnvironment)
+
+    $previous = @{}
+    $dockerArgs = @('compose', '-f', $MainCompose, '--profile', 'spark', 'run', '--rm', '--build', '--no-deps')
+    $prevEap = $ErrorActionPreference
+    try {
+        foreach ($name in $SparkEnvironment.Keys) {
+            # Only pass variable names on the native command line. In PowerShell
+            # 5.1, quote-bearing values do not reliably survive native argv.
+            if ($SparkEnvironment[$name]) {
+                $previous[$name] = [Environment]::GetEnvironmentVariable($name)
+                [Environment]::SetEnvironmentVariable($name, $SparkEnvironment[$name])
+                $dockerArgs += @('-e', $name)
+            } else {
+                # Override inherited Compose defaults, including values from .env.
+                $dockerArgs += @('-e', "${name}=")
+            }
+        }
+        Write-Host ">> docker compose --profile spark run --rm --build --no-deps spark-identity" -ForegroundColor DarkGray
+        $ErrorActionPreference = 'Continue'
+        & docker @dockerArgs spark-identity
+        if ($LASTEXITCODE -ne 0) {
+            throw "Spark container exited with code $LASTEXITCODE."
+        }
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+        foreach ($name in $previous.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $previous[$name])
+        }
+    }
+}
+
+function Get-SparkEnvironment {
+    param([string]$RunMode)
+    return @{
+        SPARK_MODE = $SparkMode
+        SPARK_RUN_MODE = $RunMode
+        SPARK_REPLAY_OF_EXECUTION_ID = $SparkReplayOfExecutionId
+        SPARK_EXECUTION_ID = $SparkExecutionId
+        SPARK_LOGICAL_RUN_ID = $SparkLogicalRunId
+        SPARK_LOGICAL_DATE = $SparkLogicalDate
+        SPARK_BUSINESS_DATE_FROM = $SparkBusinessDateFrom
+        SPARK_BUSINESS_DATE_TO = $SparkBusinessDateTo
+        SPARK_INVENTORY_SNAPSHOT_ID = $SparkInventorySnapshotId
+        SPARK_INVENTORY_SNAPSHOT_REF = $SparkInventorySnapshotRef
+        SPARK_CLICKSTREAM_SNAPSHOT_ID = $SparkClickstreamSnapshotId
+        SPARK_CLICKSTREAM_SNAPSHOT_REF = $SparkClickstreamSnapshotRef
+        SPARK_GIT_SHA = $SparkGitSha
+        KAFKA_BOOTSTRAP_SERVERS = 'kafka:29092'
+        ACKNOWLEDGE_KAFKA_LOSS = ($AcknowledgeKafkaLoss -join ',')
+    }
+}
+
 function Invoke-SparkIdentityLocal {
     Ensure-IcebergHostDir
     if ($SparkMode -ne 'hourly') {
@@ -531,25 +610,7 @@ finally:
     }
     $checkpointDir = Join-Path $RepoRoot '.local\graphframes-checkpoints'
     New-Item -ItemType Directory -Force -Path $checkpointDir | Out-Null
-    # The job runs on the compose network, so Kafka is the internal listener,
-    # not the host's 127.0.0.1:9092. Restore the host value afterwards.
-    $previousKafka = $env:KAFKA_BOOTSTRAP_SERVERS
-    $previousMode = $env:SPARK_MODE
-    $previousLoss = $env:ACKNOWLEDGE_KAFKA_LOSS
-    $env:SPARK_MODE = $SparkMode
-    $env:KAFKA_BOOTSTRAP_SERVERS = "kafka:29092"
-    $env:ACKNOWLEDGE_KAFKA_LOSS = ($AcknowledgeKafkaLoss -join ',')
-    try {
-        Invoke-CheckedCommand "docker compose -f $MainCompose --profile spark run --rm --build --no-deps spark-identity"
-    }
-    finally {
-        if ($null -eq $previousKafka) { Remove-Item Env:KAFKA_BOOTSTRAP_SERVERS -ErrorAction SilentlyContinue }
-        else { $env:KAFKA_BOOTSTRAP_SERVERS = $previousKafka }
-        if ($null -eq $previousMode) { Remove-Item Env:SPARK_MODE -ErrorAction SilentlyContinue }
-        else { $env:SPARK_MODE = $previousMode }
-        if ($null -eq $previousLoss) { Remove-Item Env:ACKNOWLEDGE_KAFKA_LOSS -ErrorAction SilentlyContinue }
-        else { $env:ACKNOWLEDGE_KAFKA_LOSS = $previousLoss }
-    }
+    Invoke-SparkContainerLocal (Get-SparkEnvironment -RunMode scheduled)
 }
 
 # Views over Gold. Never WAP-published (only tables are), so they are built after
@@ -780,6 +841,12 @@ try {
     if ($Scope -ne "all" -and $Task -ne "quality") {
         throw "-Scope is only valid with -Task quality."
     }
+    if ($Task -ne "historical") {
+        $historicalOptions = $PSBoundParameters.Keys | Where-Object { $_ -like 'Spark*' -and $_ -ne 'SparkMode' }
+        if ($historicalOptions) {
+            throw "-$($historicalOptions -join ', -') requires -Task historical."
+        }
+    }
     switch ($Task) {
         "up" {
             Ensure-IcebergHostDir
@@ -897,6 +964,18 @@ try {
                 Invoke-SparkIdentityLocal
             }
         }
+        "historical" {
+            if (-not $SparkRunMode) {
+                throw "-Task historical requires -SparkRunMode replay, restate, or full_rebuild."
+            }
+            if ($AcknowledgeKafkaLoss -or $PSBoundParameters.ContainsKey('DbtSource') -or
+                $RestateFrom -or $RestateTo -or $RestateEmptyDates) {
+                throw "-Task historical does not use dbt, POS restatement options, or live Kafka loss acknowledgments."
+            }
+            Invoke-Step "Isolated Spark $SparkRunMode ($SparkMode); no dbt or publish" {
+                Invoke-SparkContainerLocal (Get-SparkEnvironment -RunMode $SparkRunMode)
+            }
+        }
         "load-duckdb" {
             Ensure-IcebergHostDir
             Invoke-Step "Load Iceberg warehouse into DuckDB" {
@@ -927,9 +1006,9 @@ try {
                 Write-Host "Metadata execution_id: $execId" -ForegroundColor DarkGray
             }
         }
-        # Replay: Spark + dbt twice over the same Bronze, POS file and evaluation
-        # date, fingerprinting pending Gold each time. Publishes nothing; keep the
-        # producers idle and use the same evaluation date for both passes.
+        # Repeatability check (distinct from -Task historical -SparkRunMode replay):
+        # scheduled Spark + dbt twice, fingerprinting pending Gold each time.
+        # Does not publish Gold. Keep producers idle and use the same date.
         "replay" {
             if ($DbtSource -ne "iceberg" -or (Test-PosRestatement)) {
                 throw "-Task replay needs -DbtSource iceberg and no restatement range."

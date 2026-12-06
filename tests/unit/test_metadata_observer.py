@@ -150,10 +150,159 @@ def test_metadata_ddl_files_exist() -> None:
         "layer_catalog",
         "metric_catalog",
         "pipeline_run",
+        "pipeline_run_input",
         "table_freshness",
         "dq_check_result",
     ):
         assert f"meta.{table}" in schema
+
+
+@pytest.fixture
+def input_manifest(tmp_path: Path) -> tuple[Path, dict]:
+    path = tmp_path / "registry" / "run=exec-2" / "inputs.json"
+    path.parent.mkdir(parents=True)
+    manifest = {
+        "schema_version": 1,
+        "execution_id": "exec-2",
+        "logical_run_id": "daily-2026-12-05",
+        "logical_date": "2026-12-05",
+        "run_mode": "replay",
+        "replay_of_execution_id": "exec-1",
+        "inputs": [
+            {
+                "input_role": "raw_inventory",
+                "dataset_fqn": "local.bronze.inventory_records",
+                "dataset_identity": "inventory-table-uuid",
+                "version_type": "ICEBERG_SNAPSHOT",
+                "version_id": "9223372036854775807",
+                "snapshot_committed_at": "2026-12-05T00:01:02.123456Z",
+                "pinned_at": "2026-12-05T00:02:00+00:00",
+                "retention_until": "2026-12-20T00:02:00Z",
+                "snapshot": {"metadata_location": "warehouse/inventory.metadata.json"},
+            },
+            {
+                "input_role": "raw_clickstream",
+                "dataset_fqn": "local.bronze.clickstream_records",
+                "dataset_identity": "clickstream-table-uuid",
+                "version_type": "ICEBERG_SNAPSHOT",
+                "version_id": None,
+                "snapshot_committed_at": None,
+                "pinned_at": "2026-12-05T00:02:00Z",
+                "retention_until": None,
+                "snapshot": {"snapshot_id": None},
+            },
+            {
+                "input_role": "loyalty_evidence",
+                "dataset_fqn": "bronze.pos_loyalty_ids",
+                "dataset_identity": "warehouse/bronze/pos_loyalty_ids",
+                "version_type": "PARQUET_MANIFEST",
+                "version_id": "pos-commit-1",
+                "snapshot_committed_at": "2026-12-05T00:01:00Z",
+                "pinned_at": "2026-12-05T00:02:00Z",
+                "retention_until": None,
+                "manifest": {"files": ["2026-12-05.parquet"]},
+            },
+        ],
+    }
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    return path, manifest
+
+
+def test_import_run_inputs_preserves_pinned_versions(
+    input_manifest: tuple[Path, dict], tmp_path: Path, capsys, caplog
+) -> None:
+    path, manifest = input_manifest
+    content = path.read_bytes()
+    db = tmp_path / "local_metadata.duckdb"
+    args = ["import-run-inputs", "--backend", "local", "--metadata-duckdb", str(db)]
+    assert mo.main([*args, "--manifest", str(path)]) == 0
+    assert "Recorded 3" in capsys.readouterr().out
+    assert mo.main([*args, "--manifest", str(path)]) == 0
+    assert "Recorded 0" in capsys.readouterr().out
+    assert "conflicts" not in caplog.text
+
+    conflict = tmp_path / "other_registry" / path.parent.name / path.name
+    conflict.parent.mkdir(parents=True)
+    manifest["inputs"][0]["version_id"] = "2"
+    manifest["inputs"][1]["version_id"] = "3"
+    conflict.write_text(json.dumps(manifest), encoding="utf-8")
+    assert mo.main([*args, "--manifest", str(conflict)]) == 0
+    assert "Recorded 0" in capsys.readouterr().out
+    assert "input_role=raw_inventory; keeping existing row" in caplog.text
+    assert "input_role=raw_clickstream; keeping existing row" in caplog.text
+    assert path.read_bytes() == content
+
+    writer = mo.DuckDBMetadataWriter(db)
+    try:
+        assert writer.fetchall(
+            "SELECT execution_id, input_role, logical_run_id, logical_date, run_mode, "
+            "replay_of_execution_id, dataset_fqn, dataset_identity, version_type, version_id, "
+            "snapshot_committed_at, pinned_at, retention_until "
+            "FROM meta.pipeline_run_input ORDER BY input_role"
+        ) == [
+            (
+                "exec-2", "loyalty_evidence", "daily-2026-12-05", datetime(2026, 12, 5),
+                "replay", "exec-1", "bronze.pos_loyalty_ids", "warehouse/bronze/pos_loyalty_ids",
+                "PARQUET_MANIFEST", "pos-commit-1", datetime(2026, 12, 5, 0, 1),
+                datetime(2026, 12, 5, 0, 2), None,
+            ),
+            (
+                "exec-2", "raw_clickstream", "daily-2026-12-05", datetime(2026, 12, 5),
+                "replay", "exec-1", "local.bronze.clickstream_records", "clickstream-table-uuid",
+                "ICEBERG_SNAPSHOT", None, None, datetime(2026, 12, 5, 0, 2), None,
+            ),
+            (
+                "exec-2", "raw_inventory", "daily-2026-12-05", datetime(2026, 12, 5),
+                "replay", "exec-1", "local.bronze.inventory_records", "inventory-table-uuid",
+                "ICEBERG_SNAPSHOT", "9223372036854775807", datetime(2026, 12, 5, 0, 1, 2, 123456),
+                datetime(2026, 12, 5, 0, 2), datetime(2026, 12, 20, 0, 2),
+            ),
+        ]
+        assert writer.fetchone("SELECT COUNT(*) FROM meta.pipeline_run") == (0,)
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize(
+    "field, value, message",
+    [
+        ("schema_version", 2, "Unsupported input manifest schema_version"),
+        ("input_role", "raw_inventory", "Duplicate input_role"),
+        ("version_id", 2, "version_id must be a nonempty string"),
+        ("version_type", "PARQUET_MANIFEST", "version_id must be a nonempty string"),
+        ("pinned_at", "2026-12-05T00:02:00+01:00", "pinned_at must be a UTC timestamp"),
+    ],
+)
+def test_import_run_inputs_validates_before_writing(
+    input_manifest: tuple[Path, dict], tmp_path: Path, field: str, value: object, message: str
+) -> None:
+    path, manifest = input_manifest
+    target = manifest if field == "schema_version" else manifest["inputs"][1]
+    target[field] = value
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    writer = mo.DuckDBMetadataWriter(tmp_path / "local_metadata.duckdb")
+    try:
+        writer.ensure_schema()
+        with pytest.raises(ValueError, match=message):
+            mo.import_pipeline_run_inputs(writer, manifest_path=path)
+        assert writer.fetchone("SELECT COUNT(*) FROM meta.pipeline_run_input") == (0,)
+    finally:
+        writer.close()
+
+
+def test_import_run_inputs_cli_is_fail_open(
+    input_manifest: tuple[Path, dict], tmp_path: Path, capsys
+) -> None:
+    path, _ = input_manifest
+    original = path.read_bytes()
+    # An existing directory cannot be opened as a metadata database.
+    assert mo.main([
+        "import-run-inputs", "--metadata-duckdb", str(tmp_path), "--manifest", str(path),
+    ]) == 0
+    output = capsys.readouterr()
+    assert "metadata observer failed (ignored)" in output.err
+    assert "Recorded" not in output.out
+    assert path.read_bytes() == original
 
 
 def test_parse_dbt_run_results_success_and_failure(tmp_path: Path) -> None:

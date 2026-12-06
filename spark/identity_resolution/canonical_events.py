@@ -13,9 +13,11 @@ from pyspark.sql import DataFrame, Window, functions as F, types as T
 try:
     from .consumer_exports import new_run_id, publish
     from .event_contract import parse_event
+    from .snapshot_lineage import read_snapshot, resolve_snapshot, snapshot_bytes
 except ImportError:
     from consumer_exports import new_run_id, publish
     from event_contract import parse_event
+    from snapshot_lineage import read_snapshot, resolve_snapshot, snapshot_bytes
 
 TRANSPORT = ['source_system', 'kafka_topic', 'kafka_partition', 'kafka_offset']
 CLICK_FIELDS = ['event_id', 'event_type', 'event_time', 'session_id', 'session_instance_id', 'client_id',
@@ -125,18 +127,10 @@ def log_stage(stage: str, started: float, **fields) -> None:
     print("BENCHMARK_STAGE " + json.dumps(payload, sort_keys=True), flush=True)
 
 
-def snapshot_bytes(spark, table: str) -> int:
-    """Bytes in the table's current snapshot, which is the one a full rebuild scans."""
-    row = spark.sql(
-        f"SELECT coalesce(cast(sum(file_size_in_bytes) AS bigint), 0) AS bytes FROM {table}.files"
-    ).first()
-    return int(row.bytes)
-
-
 def promote_events(spark, bronze_catalog: str, silver_catalog: str, root: str,
                    run_id: str | None = None,
                    streams: tuple[str, ...] = ('clickstream', 'inventory'),
-                   snapshots: dict | None = None) -> dict[str, DataFrame]:
+                   snapshots: dict | None = None, *, pins: dict | None = None) -> dict[str, DataFrame]:
     """Pin each source snapshot, persist outputs, then return canonical sources.
 
     ``streams`` limits the rebuild: hourly identity skips inventory, and the
@@ -149,19 +143,23 @@ def promote_events(spark, bronze_catalog: str, silver_catalog: str, root: str,
     """
     outputs = {}
     run_id = run_id or new_run_id()
+    if pins is None:
+        pins = {
+            stream: resolve_snapshot(spark, f'{bronze_catalog}.bronze.{stream}_records')
+            for stream in streams
+        }
+    if set(pins) != set(streams):
+        raise ValueError('Exactly one pinned Bronze input is required per selected stream')
     spark.sql(f'CREATE NAMESPACE IF NOT EXISTS {silver_catalog}.silver')
     for stream in streams:
         started = time.perf_counter()
         source = f'{bronze_catalog}.bronze.{stream}_records'
-        # Resolve a committed snapshot before starting the several output actions.
-        # Fail closed for missing raw tables rather than using legacy filtered data.
-        head = spark.sql(f'SELECT snapshot_id FROM {source}.history ORDER BY made_current_at DESC LIMIT 1').first()
-        if head is None:
-            raw = spark.table(source).limit(0)
-        else:
-            raw = spark.read.option('snapshot-id', str(head.snapshot_id)).table(source)
+        pinned = pins[stream]
+        if pinned.table_fqn != source:
+            raise ValueError(f'Pinned input for {stream} belongs to {pinned.table_fqn}, expected {source}')
+        raw = read_snapshot(spark, pinned)
         if snapshots is not None:
-            snapshots[stream] = None if head is None else int(head.snapshot_id)
+            snapshots[stream] = pinned.snapshot_id
         canonical, invalid, duplicates = canonicalize(raw, stream)
         frames = [frame.cache() for frame in (canonical, invalid, duplicates)]
         try:
@@ -176,8 +174,8 @@ def promote_events(spark, bronze_catalog: str, silver_catalog: str, root: str,
                 gaps.writeTo(f'{silver_catalog}.silver.inventory_offset_gaps').using('iceberg').createOrReplace()
                 publish(gaps, root, 'inventory_offset_gaps', run_id)
             write_exports(*frames, root, stream, run_id)
-            scanned = snapshot_bytes(spark, source) if head is not None else 0
-            print(json.dumps(dict(stream=stream, bronze_snapshot_id=head.snapshot_id if head else None,
+            scanned = snapshot_bytes(spark, pinned)
+            print(json.dumps(dict(stream=stream, bronze_snapshot_id=pinned.snapshot_id,
                                   input_rows=input_rows, input_bytes=scanned, canonical_rows=counts[0],
                                   invalid_rows=counts[1], duplicate_rows=counts[2],
                                   payload_conflict_rows=frames[2].filter(

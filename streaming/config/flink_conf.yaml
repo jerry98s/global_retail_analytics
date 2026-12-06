@@ -48,9 +48,14 @@ inventory_bronze_watermark_delay_seconds: ${INVENTORY_BRONZE_WATERMARK_DELAY_SEC
 inventory_silver_watermark_delay_seconds: ${INVENTORY_SILVER_WATERMARK_DELAY_SECONDS:-60}
 iceberg_catalog_name:    iceberg_catalog
 iceberg_catalog_type:    hadoop
+# Raw Bronze cutover only. Local and existing cloud jobs leave the class empty.
+# When enabled, both raw tables must already exist in the target database.
+iceberg_bronze_catalog_impl: ${ICEBERG_BRONZE_CATALOG_IMPL:-}
+iceberg_bronze_namespace: ${ICEBERG_BRONZE_NAMESPACE:-bronze}
 # Hourly silver only. Empty locally (Hadoop catalog). Cloud sets the Glue
-# catalog class so Redshift can read the committed snapshot. Bronze stays Hadoop.
+# catalog class so Redshift can read the committed snapshot.
 iceberg_silver_catalog_impl: ${ICEBERG_SILVER_CATALOG_IMPL:-}
+# Shared by custom catalogs; not applied to Hadoop.
 iceberg_io_impl: ${ICEBERG_IO_IMPL:-}
 # Glue database Redshift's silver external schema points at. Local is `silver`.
 iceberg_silver_namespace: ${ICEBERG_SILVER_NAMESPACE:-silver}

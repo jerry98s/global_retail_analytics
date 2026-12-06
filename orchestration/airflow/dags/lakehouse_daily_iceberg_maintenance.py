@@ -1,14 +1,12 @@
 """
-Iceberg maintenance DAG.
+Read-only Iceberg maintenance inspection, scheduled daily at 03:00 UTC.
 
-Submits a Spark EMR step (spark/maintenance/iceberg_maintenance.py) that runs
-Iceberg `rewrite_data_files` on the Flink streaming sinks and
-`expire_snapshots` on every Bronze/Silver Iceberg table. Iceberg ships these
-procedures for Spark only.
-
-Schedule: 03:00 UTC daily — off-peak, after the warehouse_daily_batch_pipeline
-finishes (~02:30 UTC). max_active_runs=1 plus the EMR step guard keep one run
-in flight; a re-run on the same Iceberg state is a no-op.
+The Spark step inspects snapshots and refs in the configured Hadoop catalogs
+and previews maintenance. It does not compact, expire snapshots, drop tags, or
+delete orphan files. The schedule and EMR step guard are not an exclusive
+window for Flink, Spark, or external readers. There is no Airflow mutation
+parameter: enabling destructive scheduling would first require a verified
+coordinated catalog, reader/writer exclusion, and tested recovery.
 
 Required Airflow Variables:
   - emr_cluster_id
@@ -16,13 +14,13 @@ Required Airflow Variables:
   - bronze_iceberg_warehouse
   - silver_iceberg_warehouse
 
-Retention defaults (job arguments): Bronze 7 days, Silver 30 days, and the
-last 5 snapshots of every table are always kept.
+Preview retention: Bronze 7 days, Silver 30 days, and at least 5 snapshots
+on the main branch by default. Any non-main ref blocks expiration on its table.
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import boto3
 from airflow import DAG
@@ -40,7 +38,7 @@ SPARK_PACKAGES = "org.apache.iceberg:iceberg-spark-runtime-3.4_2.12:1.4.3"
 DEFAULT_ARGS = {
     "owner":               "data-platform",
     "depends_on_past":     False,
-    "start_date":          datetime(2024, 1, 1),
+    "start_date":          datetime(2024, 1, 1, tzinfo=timezone.utc),
     "retries":             1,
     "retry_delay":         timedelta(minutes=5),
     "execution_timeout":   timedelta(hours=1),
@@ -49,37 +47,42 @@ DEFAULT_ARGS = {
 
 
 def _iceberg_maintenance_step() -> dict:
-    """EMR step: Spark Iceberg compaction + snapshot expiration."""
+    """EMR step: read-only snapshot and ref inspection."""
     cmd = (
-        "aws s3 sync s3://{{ var.value.artifacts_bucket }}/spark /opt/spark-maintenance "
+        'aws s3 sync "s3://$1/spark" /opt/spark-maintenance '
         "&& cd /opt/spark-maintenance/maintenance "
         f"&& spark-submit --master yarn --deploy-mode cluster --packages {SPARK_PACKAGES} "
         "iceberg_maintenance.py "
-        "--bronze-warehouse {{ var.value.bronze_iceberg_warehouse }} "
-        "--silver-warehouse {{ var.value.silver_iceberg_warehouse }}"
+        '--dry-run --bronze-warehouse "$2" --silver-warehouse "$3"'
     )
     return {
         "Name":            STEP_NAME,
         "ActionOnFailure": "CONTINUE",
         "HadoopJarStep": {
             "Jar":  "command-runner.jar",
-            "Args": ["bash", "-lc", cmd],
+            "Args": [
+                "bash", "-lc", cmd, STEP_NAME,
+                "{{ var.value.artifacts_bucket }}",
+                "{{ var.value.bronze_iceberg_warehouse }}",
+                "{{ var.value.silver_iceberg_warehouse }}",
+            ],
         },
     }
 
 
 def _no_existing_maintenance_step() -> bool:
-    """Skip submission if a PENDING or RUNNING maintenance step exists."""
+    """Skip submission while an earlier inspection is active on EMR."""
     cluster_id = Variable.get("emr_cluster_id")
-    response = boto3.client("emr").list_steps(
+    pages = boto3.client("emr").get_paginator("list_steps").paginate(
         ClusterId=cluster_id,
-        StepStates=["PENDING", "RUNNING"],
+        StepStates=["PENDING", "RUNNING", "CANCEL_PENDING"],
     )
-    for step in response.get("Steps", []):
-        if step.get("Name", "") == STEP_NAME:
-            state = step.get("Status", {}).get("State", "UNKNOWN")
-            print(f"EMR step {step['Id']} is {state}; skipping duplicate maintenance run.")
-            return False
+    for page in pages:
+        for step in page.get("Steps", []):
+            if step.get("Name") == STEP_NAME:
+                state = step.get("Status", {}).get("State", "UNKNOWN")
+                print(f"EMR step {step['Id']} is {state}; skipping duplicate maintenance run.")
+                return False
     return True
 
 

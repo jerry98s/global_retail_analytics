@@ -1,13 +1,12 @@
 """Time the local Spark identity job at 1x, 5x and 10x Bronze.
 
 Each scale is built in ``.local/benchmark`` by replicating the current Bronze
-with remapped ids. The real ``.local/iceberg`` warehouse is not written. The
-measured command is the same ``spark-submit`` the local stack uses, pointed at
-the copy, with a 2g driver heap. The image default of 1g completes 1x and 5x
-and runs out of heap at 10x. The job prints one ``BENCHMARK_STAGE`` line for
-inventory promotion, clickstream promotion, the hourly export and the identity
-graph, with the snapshot bytes each promotion scans. This is a Spark scaling
-check, not a streaming throughput result.
+with remapped ids. The real ``.local/iceberg`` warehouse is not written.
+Spark runs an isolated full rebuild against each copy without Kafka. The
+image default of 1g completes 1x and 5x and runs out of heap at 10x, so the
+benchmark defaults to 2g. It collects ``BENCHMARK_STAGE`` timing and input
+bytes and counts identity rows from that attempt's export manifests. This
+is a Spark scaling check, not a streaming throughput result.
 """
 
 from __future__ import annotations
@@ -15,14 +14,24 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import subprocess
 import threading
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from urllib.parse import unquote, urlsplit
+from uuid import uuid4
 
 REPO = Path(__file__).resolve().parents[2]
 COMPOSE = REPO / "infra" / "docker" / "compose" / "docker-compose.yml"
 SCALES = (1, 5, 10)
 CONTAINER = "gra-benchmark-spark"
+BENCHMARK_MOUNT = PurePosixPath("/tmp/benchmark")
+# Flink records this absolute path in the local Iceberg metadata.
+SOURCE_MOUNT = PurePosixPath("/tmp/iceberg")
+SPARK_PY_FILES = (
+    "graph_logic.py,canonical_events.py,consumer_exports.py,event_contract.py,"
+    "kafka_frontier.py,pos_loyalty.py,execution_manifest.py,replay_inputs.py,snapshot_lineage.py"
+)
 
 _MEM = re.compile(r"^([0-9]+(?:\.[0-9]+)?)([A-Za-z]+)")
 _MEM_UNITS = {"b": 1 / 1024 / 1024, "kib": 1 / 1024, "kb": 1 / 1024,
@@ -102,12 +111,14 @@ class _PeakMemory:
             self._stop.wait(1)
 
 
-def _compose_script(body: str, benchmark_mount: Path) -> list[str]:
+def _compose_script(body: str, benchmark_mount: Path, source: Path | None = None) -> list[str]:
+    source_mount = ["-v", f"{source.resolve()}:{SOURCE_MOUNT}:ro"] if source is not None else []
     return [
         "docker", "compose", "-f", str(COMPOSE), "--profile", "spark",
         "run", "--rm", "--no-deps", "--name", CONTAINER,
         "--label", "gra-benchmark=identity",
-        "-v", f"{benchmark_mount}:/tmp/benchmark",
+        "-v", f"{benchmark_mount}:{BENCHMARK_MOUNT}",
+        *source_mount,
         "spark-identity", body,
     ]
 
@@ -117,16 +128,17 @@ def _input_counts(log_text: str) -> dict:
     return json.loads(line[len("BENCHMARK_INPUT "):])
 
 
-def _manifest_files(warehouse: Path, name: str) -> list[Path]:
-    export_dir = warehouse / "consumer_current" / name
+def _manifest_files(exports: Path, container_exports: PurePosixPath, name: str) -> list[Path]:
+    export_dir = exports / name
     manifest = export_dir / "manifest"
-    marker = f"/consumer_current/{name}/"
     files = []
     for entry in json.loads(manifest.read_text(encoding="utf-8"))["entries"]:
-        url = str(entry["url"]).replace("\\", "/")
-        if marker not in url:
-            raise ValueError(f"{manifest}: entry outside {marker}: {url}")
-        files.append(export_dir / url.split(marker, 1)[1])
+        url = urlsplit(entry["url"])
+        path = PurePosixPath(unquote(url.path))
+        if (url.scheme not in ("", "file") or url.netloc or ".." in path.parts
+                or not path.is_relative_to(container_exports / name)):
+            raise ValueError(f"{manifest}: entry outside this attempt's {name}: {entry['url']}")
+        files.append(export_dir.joinpath(*path.relative_to(container_exports / name).parts))
     missing = [str(path) for path in files if not path.is_file()]
     if missing:
         raise FileNotFoundError(f"{manifest} lists missing files: {missing}")
@@ -145,11 +157,11 @@ def parse_stages(log_text: str) -> dict[str, dict]:
     return stages
 
 
-def _output_counts(warehouse: Path) -> dict[str, int]:
+def _output_counts(exports: Path, container_exports: PurePosixPath) -> dict[str, int]:
     import duckdb
 
-    resolution = [str(path) for path in _manifest_files(warehouse, "identity_resolution")]
-    edges = [str(path) for path in _manifest_files(warehouse, "identity_edges")]
+    resolution = [str(path) for path in _manifest_files(exports, container_exports, "identity_resolution")]
+    edges = [str(path) for path in _manifest_files(exports, container_exports, "identity_edges")]
     con = duckdb.connect()
     try:
         rows, components = con.execute(
@@ -164,6 +176,16 @@ def _output_counts(warehouse: Path) -> dict[str, int]:
 
 def _scale_dir(root: Path, copies: int) -> Path:
     return root / f"scale-{copies}"
+
+
+def _identity_command(warehouse: PurePosixPath, driver_memory: str, execution_id: str) -> str:
+    return (
+        f"exec /opt/spark/bin/spark-submit --master 'local[*]' --driver-memory {shlex.quote(driver_memory)} "
+        f"--py-files {SPARK_PY_FILES} identity_resolution_job.py --local "
+        f"--mode all --run-mode full_rebuild --execution-id {shlex.quote(execution_id)} "
+        f"--bronze-warehouse file://{warehouse} --silver-warehouse file://{warehouse} "
+        f"--pos-loyalty-path {warehouse}/pos"
+    )
 
 
 def _commit_benchmark_manifest(pos: Path) -> None:
@@ -196,32 +218,27 @@ def run_scale(copies: int, source: Path, benchmark: Path, driver_memory: str, pr
     dest = _scale_dir(benchmark, copies)
     dest.mkdir(parents=True, exist_ok=True)
     mount = benchmark.resolve()
+    warehouse = BENCHMARK_MOUNT / dest.name
     replicate = (
-        "mkdir -p /tmp/benchmark/scale-{n}/checkpoints && "
-        "exec /opt/spark/bin/spark-submit --master local[*] --driver-memory {memory} --py-files scale_ids.py "
+        f"exec /opt/spark/bin/spark-submit --master 'local[*]' --driver-memory {shlex.quote(driver_memory)} "
+        "--py-files scale_ids.py "
         "replicate_bronze.py "
-        "--source-warehouse file:///tmp/iceberg "
-        "--dest-warehouse file:///tmp/benchmark/scale-{n} "
-        "--copies {n} "
-        "--pos-source /tmp/iceberg/bronze/pos_transactions/data "
-        "--pos-dest /tmp/benchmark/scale-{n}/pos"
-    ).format(n=copies, memory=driver_memory)
-    identity = (
-        "exec /opt/spark/bin/spark-submit --master local[*] --driver-memory {memory} "
-        "--py-files graph_logic.py,canonical_events.py,consumer_exports.py,event_contract.py,pos_loyalty.py "
-        "identity_resolution_job.py --local "
-        "--bronze-warehouse file:///tmp/benchmark/scale-{n} "
-        "--silver-warehouse file:///tmp/benchmark/scale-{n} "
-        "--pos-loyalty-path /tmp/benchmark/scale-{n}/pos "
-        "--checkpoint-dir /tmp/benchmark/scale-{n}/checkpoints"
-    ).format(n=copies, memory=driver_memory)
+        f"--source-warehouse file://{SOURCE_MOUNT} "
+        f"--dest-warehouse file://{warehouse} "
+        f"--copies {copies} "
+        f"--pos-source {SOURCE_MOUNT}/bronze/pos_transactions/data "
+        f"--pos-dest {warehouse}/pos"
+    )
+    execution_id = f"benchmark-{uuid4().hex}"
+    export_subdir = PurePosixPath("historical_runs", f"run={execution_id}", "exports")
+    identity = _identity_command(warehouse, driver_memory, execution_id)
     subprocess.run(["docker", "rm", "-f", CONTAINER], capture_output=True, check=False)
     replicate_log = dest / "replicate.log"
     started = time.perf_counter()
     if prepare or not replicate_log.is_file():
         with replicate_log.open("w", encoding="utf-8") as log:
             proc = subprocess.run(
-                _compose_script(replicate, mount),
+                _compose_script(replicate, mount, source),
                 cwd=REPO, stdout=log, stderr=subprocess.STDOUT, check=False,
             )
         if proc.returncode != 0:
@@ -246,6 +263,7 @@ def run_scale(copies: int, source: Path, benchmark: Path, driver_memory: str, pr
     inventory_seconds = stages["inventory_promote"]["seconds"]
     result = {
         "scale": copies,
+        "execution_id": execution_id,
         "driver_memory": driver_memory,
         "wall_seconds": round(wall, 1),
         "prepare_seconds": round(measured_at - started, 1),
@@ -263,7 +281,7 @@ def run_scale(copies: int, source: Path, benchmark: Path, driver_memory: str, pr
         "clickstream_input_bytes": stages["clickstream_promote"].get("input_bytes"),
         "identity_input_bytes": stages["identity"].get("input_bytes"),
         **prepared,
-        **_output_counts(dest),
+        **_output_counts(dest.joinpath(*export_subdir.parts), warehouse / export_subdir),
     }
     print(json.dumps(result, sort_keys=True))
     return result
