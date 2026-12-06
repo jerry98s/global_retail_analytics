@@ -4,10 +4,11 @@ Instructions for AI agents and automation working in this repository.
 
 ## Guidance Hierarchy
 
-This file is the single cross-agent guide: branches, commands, and do-nots live
-here only. `.cursor/rules/*.mdc` hold path-scoped facts (dbt, Flink, Spark,
-Airflow, quality, Python) and must not repeat this file. `ARCHITECTURE.md` is the
-architecture authority.
+Start from the repository root and check the current branch before choosing a
+runner or target. Cursor applies `.cursor/rules/*.mdc`; in Codex, read the
+frontmatter, then read the rules whose `globs` match the paths you will touch
+and any `alwaysApply: true` rules. These rules cover dbt, Flink, Spark, Airflow,
+quality, and Python. `ARCHITECTURE.md` is the architecture authority.
 
 Use `ARCHITECTURE.md`, `docs/ENVIRONMENTS.md`, `docs/data-model/`, and
 `docs/decisions/ADR-*.md` for design decisions. Use `docs/runbooks/` for
@@ -36,11 +37,14 @@ logic when the user asks.
 
 ### Agent verification and review
 
-- For pipeline correctness reviews, use `$review-data-pipeline` from
-  `.agents/skills/review-data-pipeline/SKILL.md`; reviews do not authorize fixes.
-- For verifying pipeline changes, use `$verify-data-pipeline` from
-  `.agents/skills/verify-data-pipeline/SKILL.md`. Select checks for the changed
-  layer and branch; do not substitute fixture success for live-path evidence.
+- `.agents/skills/review-data-pipeline/SKILL.md` — read-only correctness review.
+- `.agents/skills/verify-data-pipeline/SKILL.md` — select verification by layer
+  and branch; fixture success is not live-path evidence.
+- `.agents/skills/local-stack-loop/SKILL.md` — full local demo on this branch;
+  it writes runtime data and is not the default check for a narrow edit.
+- `.agents/skills/sync-branches/SKILL.md` — port a specified shared change
+  between branches when requested, preserving target-specific wiring.
+  Use `$skill-name` in Codex or `/skill-name` in Cursor.
 - Before claiming success, report the checkout/commit, commands and working
   directories, exit codes, relevant test counts, and failed/skipped checks with
   reasons. Distinguish unit, integration, and deployed-cloud evidence.
@@ -54,7 +58,6 @@ logic when the user asks.
 ### Local Stack (Windows) — `local-testing-version`
 
 ```powershell
-git checkout local-testing-version
 uv sync --group dev
 .\scripts\local\run_local_stack.ps1 -Task up
 .\scripts\local\run_local_stack.ps1 -Task topics

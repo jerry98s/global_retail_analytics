@@ -11,13 +11,17 @@ Copy `profiles.yml.example` to gitignored `profiles.yml`.
 
 ## Commands
 
-Run from the project directory. The profile default target is `dev`; local work must pass `--target local`.
+Run from the project directory. Pass `--target local` explicitly for offline
+work. Copy the example profile before running dbt; keep the copy untracked.
 
 ```powershell
-cd transformation\dbt_project
-..\.venv\Scripts\dbt.exe deps --profiles-dir . --target local
-..\.venv\Scripts\dbt.exe build --profiles-dir . --target local --vars "{\"wap_phase\": \"pending\"}" --select <model>
+Set-Location transformation\dbt_project
+..\..\.venv\Scripts\dbt.exe deps --profiles-dir . --target local
+..\..\.venv\Scripts\dbt.exe parse --profiles-dir . --target local --vars '{wap_phase: pending}'
 ```
+
+Parsing checks configuration, not data. For builds and tests use the isolated
+verification procedure in `docs/runbooks/codex-workflow.md`.
 
 | Target | Engine | Connection |
 |---|---|---|
