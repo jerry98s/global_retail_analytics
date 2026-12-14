@@ -19,7 +19,7 @@ Do not assume main has the local branch's scripts or targets.
 | Affected layer | Verification route |
 |---|---|
 | Python contracts | Unit regression plus full offline unit suite; Ruff for touched code |
-| Graph/reference fixtures | Relevant generator `--check`; actual GraphFrames parity for runtime changes |
+| Graph/reference fixtures | Relevant generator `--check` and real Spark identity parity for runtime changes |
 | Canonical replay | `tests/integration/verify_bronze_replay.py --iceberg` under Spark; see bronze replay runbook |
 | dbt / Gold WAP | Applicable live/pending compilation and isolated materialization/tests; GE where affected |
 | Deployment wiring | Safe local checks plus explicitly authorized cloud smoke/E2E; main's cloud runbook |

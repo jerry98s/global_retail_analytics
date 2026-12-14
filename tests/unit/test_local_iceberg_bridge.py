@@ -74,7 +74,7 @@ class TestLocalIcebergBridge:
         assert "/data/**" not in src, "only POS Bronze may be globbed; exports are read through manifests"
 
     def test_run_local_stack_has_spark_identity_task(self) -> None:
-        # ADR-010: local GraphFrames runs in the Spark Docker image against
+        # ADR-010: identity resolution runs in the Spark Docker image against
         # .local/iceberg; fidelity mode requires real Spark exports.
         ps1 = (_REPO / "scripts/local/run_local_stack.ps1").read_text(encoding="utf-8")
         assert '"spark"' in ps1
@@ -112,7 +112,8 @@ class TestLocalIcebergBridge:
         assert f"ICEBERG_VERSION={flink_iceberg}" in versions
         assert f"ICEBERG_VERSION={flink_iceberg}" in dockerfile
         assert "apache/spark:3.4.1-python3" in dockerfile
-        assert "graphframes" in dockerfile
+        assert "graphframes" not in dockerfile.lower()
+        assert "GRAPHFRAMES_VERSION" not in versions
 
     def test_run_local_stack_supports_iceberg_dbt_source(self) -> None:
         ps1 = (_REPO / "scripts/local/run_local_stack.ps1").read_text(encoding="utf-8")

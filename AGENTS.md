@@ -18,7 +18,7 @@ operational procedures.
 
 A production-style retail data platform with three sources (POS batch,
 inventory stream, clickstream stream). Cloud path: Kafka/MSK → Flink → Iceberg
-→ Redshift/dbt → Airflow/MWAA, plus Spark GraphFrames identity resolution
+→ Redshift/dbt → Airflow/MWAA, plus Spark identity resolution
 (ADR-010), GE, Terraform, and Streamlit. Local path simulates the lake with
 Docker Kafka/Flink/Spark and DuckDB.
 
@@ -84,7 +84,7 @@ uv sync --group dev
 - `-Task quality`: audit and publish Finance, refresh Marketing's financial models from the committed Finance release, then audit and publish Marketing and Catalog. Each scope saves its row-count baseline after publish. Pass `-AcknowledgeShrink <schema.table>` for an expected shrink. The run also checks Silver with GE and runs `pytest tests/unit`. `-Scope finance|marketing|catalog` limits Gold audit and publish to one owner.
 - `-Task replay`: Spark and dbt twice over the same Bronze, POS file and date, then `scripts/local/replay_check.py` compares fingerprints of the Spark exports, Customer 360 models and pending Gold. It never publishes. Keep producers idle and finish the same calendar day. Follow with `tests/integration/verify_customer_360.py` on pending Gold.
 - POS restatement: pass `-RestateFrom`/`-RestateTo` to both `-Task dbt` and `-Task quality` (validated by the DAG's `pos_restatement` plugin). A day whose corrected file has no lines must also be listed in `-RestateEmptyDates`, or the audit blocks.
-- Identity graph (ADR-010): `-Task spark` runs the GraphFrames job in the
+- Identity graph (ADR-010): `-Task spark` runs the Spark identity job in the
   local Spark 3.4.1 Docker image (`infra/docker/spark`) and writes
   `.local/iceberg/silver/identity_resolution`. `-SparkMode all|hourly|inventory`
   (default `all`) matches the job: `hourly` is clickstream and identity;
@@ -123,20 +123,23 @@ live on `main`.
 ## Spark (identity resolution, ADR-010)
 
 - `spark/identity_resolution/identity_resolution_job.py` (PySpark +
-  GraphFrames) builds edges + connected components and writes
+  union-find) builds edges + connected components and writes
   `silver.identity_resolution` / `silver.identity_edges` /
-  `silver.loyalty_link_claims` / `silver.device_session_associations`
+  `silver.loyalty_link_claims` / `silver.device_session_associations` / `silver.identity_link_events`
   (Iceberg), plus local DuckDB bridge (never glob Iceberg `data/` dirs —
   superseded snapshot files can linger). Blank identifiers are normalized
-  away before graph build. Only verified v1.3 account-to-loyalty logins merge
-  (ADR-003); devices never merge customers.
+  away before graph build. Active pinned authority links can merge or split
+  components; v1.3 login claims form edges only in explicit local simulator
+  mode. Devices never merge customers. Retain `customer_key_registry/`
+  generations for replay and recovery.
 - `spark/identity_resolution/graph_logic.py` is the rules source of truth;
   `generate_fixture.py` regenerates the dbt seed fixture (CI `--check`).
-  CI also runs the real DataFrame/GraphFrames path via
+  CI also runs the real Spark DataFrame path via
   `tests/integration/verify_spark_identity.py`.
 - dbt `int_identity_resolution` is a thin view over
   `source('silver', 'identity_resolution')`; the old SQL edge/component
-  models are retired. WAP unchanged — Gold marts stay dbt-built.
+  models are retired. Gold marts stay dbt-built. `control.customer_360_publication`
+  pins the Spark attempt and the Finance release Marketing actually read.
 - Submit: `.\scripts\local\run_local_stack.ps1 -Task spark` (`-SparkMode all|hourly|inventory`, default `all`), or the marketing (`hourly`) and warehouse (`inventory`) DAGs on `main`. `all` is local only.
 - Local scale check: `.\.venv\Scripts\python.exe scripts/local/benchmark_identity.py`
   replicates Bronze into `.local/benchmark` at 1×, 5× and 10× and times that

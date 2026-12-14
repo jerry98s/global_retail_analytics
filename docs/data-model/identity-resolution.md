@@ -2,7 +2,7 @@
 
 How raw identifiers become `customer_key` and flow into Customer 360.
 
-We use **graph-based connected components** (Spark GraphFrames — ADR-010)
+We use **graph-based connected components** (Spark and union-find, ADR-010)
 over one kind of evidence: an account verified to a loyalty card. Devices
 never merge customers, and there is no probabilistic linking (ADR-003).
 
@@ -25,7 +25,7 @@ Inventory events carry **no** customer identifier.
 
 ```
 canonical clickstream (Iceberg) + POS loyalty IDs (Parquet)
-  → Spark GraphFrames job (spark/identity_resolution/)     [ADR-010]
+  → Spark identity job (spark/identity_resolution/)     [ADR-010]
       → silver.identity_resolution        (full overwrite per run)
       → silver.identity_edges             (verified loyalty links that merged)
       → silver.loyalty_link_claims        (every login naming a card, verified or not)
@@ -37,26 +37,30 @@ canonical clickstream (Iceberg) + POS loyalty IDs (Parquet)
 int_identity_shared_devices         (audit: devices used by more than one account)
 ```
 
-The business rules (blank-ID normalization, the merge edge, rep priority,
-confidence/method, `customer_key` formula, associations) live in
-`spark/identity_resolution/graph_logic.py` — the Spark job mirrors them and
-the dbt seed fixtures are generated from them.
+`graph_logic.py` holds the reference graph rules. Spark uses the same
+`customer_keys.py` registry allocator as the Python reference. dbt consumes the
+assigned keys; it does not calculate an alternative key.
 
 ## Edges (`silver.identity_edges`)
 
 | Edge type | From → To | Rule |
 |-----------|-----------|------|
-| `verified_loyalty_link` | `loyalty:{id}` ↔ `customer:{id}` | A v1.3 login by the account with `loyalty_link_verified: true` |
+| `verified_loyalty_link` | `loyalty:{id}` ↔ `customer:{id}` | Active verified relationship at the pinned execution clock |
 
-One edge per (loyalty, account) pair with `first_verified_at`,
-`last_verified_at` and `evidence_event_id` (the earliest verifying login).
-Unverified claims and events before envelope 1.3.0 create no edges; the
-claims audit table keeps every claim.
+One edge per active (loyalty, account) pair with `first_verified_at`,
+`last_verified_at` and `evidence_event_id` for the current verified interval.
+The pinned [relationship contract](../../ingestion/schemas/identity_link_event.json)
+is independent of clickstream; `silver.identity_link_events` preserves one
+row per authoritative event, with both sides of a correction on the same row.
+Effective time controls ordering, and the per-pair revision breaks ties.
+Identical retries are a no-op; conflicting IDs or revisions abort the release.
+Revoking the last connecting path splits a component. Earlier links and
+revoked claims remain auditable. Local simulator mode can use v1.3 login
+flags to generate demo edges; they are not production proof.
 
-## Connected components (Spark GraphFrames)
+## Connected components
 
-True connected components via GraphFrames `connectedComponents` — no hop
-bound. Every known identifier is a vertex, so accounts and cards without a
+Union-find resolves all active links without a hop limit. Every known identifier is a vertex, so accounts and cards without a
 verified link appear as singletons.
 
 Component representative = priority-ordered minimum node:
@@ -64,10 +68,13 @@ Component representative = priority-ordered minimum node:
 1. `loyalty:*` (anchor preference — stablest identifier)
 2. `customer:*` (authenticated account)
 
-All nodes in the same component share the representative's `customer_key`
-(deterministic MD5 hash of the rep node string — identical formula in
-`graph_logic.py`, the Spark job, and dbt's `generate_customer_key` macro, so
-keys are stable across engines).
+All nodes in the same component share the anchor's registry `customer_key`.
+Bootstrap preserves nonconflicting old keys, but a legacy candidate is never
+reused for a second anchor. Later allocations start above `100000000`.
+Dormant keys can return after a split. See the [migration ADR](../decisions/ADR-010-amendment-customer-identity-lifecycle.md).
+`dim_customer` distinguishes `graph_anchor_type`/`graph_anchor_value` from
+`associated_loyalty_count`. The compatibility `loyalty_id` label is not an
+authoritative primary card. Use `marketing.identity_graph` for all members.
 
 ## Resolution methods (`intermediate.int_identity_resolution`)
 
@@ -107,11 +114,13 @@ One row per session, rebuilt in full from canonical Silver each run.
 
 | Events | Session key | Customer |
 |---|---|---|
-| Envelope 1.3+ | `session_instance_id` (producer-issued; new after 30 idle minutes, a logout or an account switch) | See below |
-| Before 1.3 | `legacy:<client_id>:<producer session_id>`, `is_legacy = true` | Always anonymous |
+| Envelope 1.3+ | `(client_id, session_instance_id)` under `instance:`; the producer starts a new instance after 30 idle minutes, a logout or an account switch | See below |
+| Before 1.3 | `(client_id, producer session_id)`, `is_legacy = true`. Keeps `legacy:<client_id>:<producer session_id>` when both parts are nonempty, unpadded and colon-free; otherwise uses `legacy_encoded:` | Always anonymous |
 
+Encoded keys length-prefix each part and distinguish NULL from empty. Consumers
+should treat `session_id` as opaque; modern IDs are no longer bare instance IDs.
 `attribution_status` comes from `silver.device_session_associations` for the
-instance:
+same client and instance:
 
 | Accounts signed in during the instance | `attribution_status` | `customer_key` |
 |---|---|---|
@@ -121,12 +130,15 @@ instance:
 
 Anonymous and ambiguous sessions stay in `fact_customer_session` and in
 `summary.sessions_daily_platform.session_count`, the conversion denominator.
+For a converted session, `order_id` and the intermediate `conversion_value`
+come from the same first checkout, ordered by canonical event time and event ID.
 
 Restatement:
 - `fact_customer_session` delete+inserts every session whose
-  `session_fingerprint` changed (a late event, or a rekeyed customer) and
-  deletes sessions that no longer exist upstream. This relies on Silver
-  holding the full clickstream history.
+  `session_fingerprint` changed. The fingerprint covers the complete stored
+  fact row, using NULL-aware, length-prefixed values. The same run deletes
+  disappeared sessions and replaces old keys when upgrading a pending clone.
+  This relies on Silver holding the full clickstream history.
 - `sessions_daily_platform` is rebuilt in full.
 - `finance.fact_sales` reprocesses any day whose stored `customer_key` no
   longer matches the line's loyalty_id key.
@@ -140,14 +152,13 @@ Nothing is inferred: loyalty membership and signing in are not consent.
   from signed-in envelope 1.3+ events whose flag is a boolean with a
   `consent_source` (the Spark contract quarantines any other 1.3 consent
   flag). Pre-1.3 flags carry no source and are ignored.
-- `intermediate.int_customer_consent` takes the latest statement per
-  `customer_key` and purpose. Statements follow the account's current
-  `customer_key`, so after a merge the latest statement across the merged
-  accounts wins.
-- `dim_customer` uses that statement; with none, the flag is `false`. An
-  opt-out takes effect on the next run.
-
-`marketing.customer_360_view` and `serving.customer_360_serving` filter `marketing_consent = true`.
+- `intermediate.int_customer_consent` takes the latest statement per account
+  and purpose, breaking timestamp ties in favor of a revoke. Every linked
+  account must grant the purpose for a combined profile to qualify.
+- Serving evaluates `marketing_consent` and the published eligibility lease
+  at read time. A successful Marketing publish applies a revoke; a stalled
+  refresh expires the old eligibility rather than serving it indefinitely.
+  Financial processing remains independent. See [Customer consent](customer-consent.md).
 
 ## RFM and order reconciliation
 
@@ -161,30 +172,45 @@ Nothing is inferred: loyalty membership and signing in are not consent.
   the same business measures.
 - Customer 360 exposes pre-refund sales, recognized refunds and
   refund-adjusted historical spend separately. It carries the daily finance
-  release separately from the hourly profile update. See the
+  release separately from the hourly profile update. Financial attributes
+  come from mapped activity even when the profile is ineligible for RFM.
+  `total_lifetime_value` remains historical pre-refund sales, and churn risk
+  is a heuristic. See the
   [loyalty finance example](./loyalty-finance.md).
 - Online checkouts are observations, not revenue. `int_order_reconciliation`
-  lists one row per `order_id` with its session and customer. POS has no
-  `order_id` yet, so every order is `unconfirmed`; matching needs a POS
-  contract change.
+  lists one row per `order_id`, using the first checkout by event time and event
+  ID so the timestamp, session and cart value all come from one event. A session
+  can observe multiple orders. POS has no `order_id` yet, so every order is
+  `unconfirmed`; matching needs a POS contract change.
 
 ## Customer 360 output chain
 
 ```
-bronze.clickstream_events + bronze/pos_loyalty_ids
-  → Spark GraphFrames job → silver.identity_resolution (Iceberg)   [ADR-010]
+bronze.clickstream_records + committed POS loyalty manifest + pinned link events
+  → Spark identity job → silver.identity_resolution (Iceberg)   [ADR-010]
                            → consumer_current/identity_resolution (Parquet)
   → int_identity_resolution (thin view over the silver source)
   → int_session_reconstruction → fact_customer_session
   → int_customer_financial_activity ← published daily loyalty purchases + refunds
-  → int_rfm_scoring (confirmed purchases and refund-adjusted spend)
+  → int_rfm_scoring (confirmed purchases and pre-refund sales)
   → int_consent_events → int_customer_consent
   → dim_customer
   → int_order_reconciliation (checkout observations, unconfirmed)
   → identity_graph
+  → Marketing WAP + control.customer_360_publication
   → customer_360_view (customer × session)
   → serving.customer_360_serving (one row per customer, sessions rolled up)
 ```
+
+The grouped Silver pointer is `consumer_current/releases/clickstream.json`.
+Its execution ID, exact file sets and Iceberg snapshot IDs identify the
+canonical events, duplicates, quarantine, identity mapping, edges, claims,
+link evidence and device associations together. The local bridge verifies
+paths belong to that attempt before loading the tables and writes the pinned
+execution ID to `silver.customer_identity_release` in the same transaction.
+Spectrum per-table manifests are a compatibility interface; Marketing
+rejects differing row-level attempt IDs. Direct per-table readers do not get
+a cross-table transaction from Spectrum.
 
 ## Propagation demo
 
@@ -195,9 +221,137 @@ card, restates the account's session, rekeys that card's POS lines and drops
 the old keys from `dim_customer`. `int_identity_changes` reads the published
 `identity_graph`, so the first phase is published before the second is built.
 
+### Alice's loyalty links, late Finance release, and historical sale rekey
+
+Customer 360 gives Alice credit for purchases in the latest committed Finance
+release using the loyalty links approved for the hourly run. The purchase date
+and the session date can move independently.
+
+```text
+Approved links + committed POS loyalty extract -> Spark identity mapping
+Daily POS delivery -> Finance WAP -> committed purchases and refunds by loyalty ID
+                     Both inputs -> join by loyalty ID -> Marketing WAP -> serving
+Marketing WAP -> publish identity graph and align live fact_sales.customer_key
+Finance WAP   -> align incoming fact_sales.customer_key to live Marketing graph
+```
+
+This example uses the local lifecycle in authority mode. Times are UTC and
+refer to scheduled runs unless marked as publication times. Assume Alice has
+one eligible Dec 13 session, consent stays valid, and there are no refunds.
+
+The Dec 13 daily Finance run publishes `F12` at 01:22, covering deliveries
+through Dec 12. The following are selected rows from
+`finance.loyalty_purchase_daily`. `F13` retains the three `F12` rows and adds
+the Dec 13 sale after a delayed publication on Dec 14 at 02:25.
+
+| First release with row | `date_key` | `loyalty_id` | `transaction_count` | `net_revenue` |
+|---|---:|---|---:|---:|
+| F12 | 20261120 | L800 | 1 | 40.00 |
+| F12 | 20261210 | L500 | 1 | 50.00 |
+| F12 | 20261212 | L500 | 1 | 120.00 |
+| F13 | 20261213 | L999 | 1 | 25.00 |
+
+1. **Alice adds L999.** Alice swipes L999 at 11:00 on Dec 13. Her 14:00
+   Marketing run sees account `C101` linked to `L500`. The 15:00 run also pins
+   the authority's approved `C101`–`L999` link. Both cards now map to key
+   `1001`, still anchored on `L500`. The link is usable before the new POS
+   delivery because approved links supply both identifiers to the graph.
+   `F12` contains Alice's two `L500` purchases, so her spend stays 170.00.
+2. **An old sale moves to Alice's profile.** The Dec 13 16:00 run pins an
+   approved link from `C101` to `L800`, which previously had its own key
+   `1008`. Marketing attributes the existing 40.00 `L800` purchase in `F12`
+   to `1001`, raising Alice's total to 210.00. When Marketing publishes the
+   new graph and customer dimension, the same WAP transaction changes the
+   live `finance.fact_sales.customer_key` to `1001`. This keeps the sales
+   line pointing to a published customer when `1008` leaves `dim_customer`.
+   The purchase amount and Finance release `F12` stay the same.
+3. **Finance is late.** The Dec 14 02:00 run still reads `F12` because the
+   01:15 Finance run has yet to publish. The POS loyalty extract has its own
+   publication boundary. Spark can pin an older complete extract or a newer
+   complete extract while `F12` remains live. A missing required file or
+   invalid extract fails the identity run. After `F13` publishes at 02:25,
+   the 03:00 Marketing run includes the 25.00 `L999` purchase.
+
+Selected `serving.customer_360_serving` rows after each run publishes. Each
+row has `customer_key = 1001`, `session_count = 1`, and
+`last_session_date_key = 20261213`. With zero refunds, `refund_adjusted_spend`
+equals `sales_before_refunds` in this example.
+
+| Marketing run (UTC) | `finance_release_id` | `finance_coverage_through_date_key` | `sales_before_refunds` | `purchase_frequency` | `last_purchase_date` |
+|---|---|---:|---:|---:|---|
+| Dec 13 14:00 | F12 | 20261212 | 170.00 | 2 | 2026-12-12 |
+| Dec 13 15:00 | F12 | 20261212 | 170.00 | 2 | 2026-12-12 |
+| Dec 13 16:00 and Dec 14 02:00 | F12 | 20261212 | 210.00 | 3 | 2026-12-12 |
+| Dec 14 03:00 | F13 | 20261213 | 235.00 | 4 | 2026-12-13 |
+
+Finance coverage comes from the committed delivery. `last_purchase_date`
+comes from Alice's mapped purchases, and `last_session_date_key` comes from
+her served sessions. An hourly refresh alone leaves Finance coverage unchanged.
+
+At 02:25, Finance WAP aligns the incoming sales rows to the live Marketing
+graph before committing `F13`. If a pending sales row still carries `1008`,
+the alignment keeps that older key from reappearing in the live fact. During
+a normal incremental dbt build, `stale_days` also picks up any remaining key
+mismatches and rebuilds those dates from retained POS data, including dates
+outside the regular lookback. An explicit POS restatement uses the operator's
+selected range.
+
+| Live `finance.fact_sales` | Finance release | `transaction_id` | `line_item_number` | `date_key` | `loyalty_id` | `customer_key` | `net_revenue` |
+|---|---|---|---:|---:|---|---:|---:|
+| Before Dec 13 16:00 Marketing run publishes | F12 | T800 | 1 | 20261120 | L800 | 1008 | 40.00 |
+| After Dec 13 16:00 Marketing run publishes | F12 | T800 | 1 | 20261120 | L800 | 1001 | 40.00 |
+| After Dec 14 02:25 Finance publish | F13 | T800 | 1 | 20261120 | L800 | 1001 | 40.00 |
+
+The `40.00` already counts toward Alice's spend on `F12`. The only increase
+in this example when Marketing consumes `F13` is the `25.00` `L999` purchase.
+
+### Reversible Customer 360 fixture
+
+The [dbt/WAP lifecycle check](../../tests/integration/verify_customer_360_lifecycle.py)
+and [Spark release/replay check](../../tests/integration/verify_customer_spark_release.py)
+exercise the stages in scratch storage. The former uses the Python graph
+reference and the actual dbt models; the latter uses the hourly Spark
+entrypoint and Iceberg.
+
+1. The raw Kafka-style envelopes for `web-a` / `si-a1` are a product view
+   (10:00, anonymous), login (10:01, `C1001`), checkout (10:03,
+   `ORDER-ABCDEF123456`, 95.00) and logout (10:04). Bronze keeps the original
+   bytes, Kafka offsets and ingestion time. The pinned snapshot supplies
+   four distinct canonical events, with no duplicates or quarantine.
+2. The POS manifest commits the `L1001` and `L2002` loyalty evidence. Initial
+   verified relationships connect `C1001` to `L1001`, and `C2002` and `C2003`
+   to `L2002`. Only the pinned authority decisions form active edges.
+   The components get the registry keys of `loyalty:L1001` (A) and
+   `loyalty:L2002` (B). `int_identity_changes` captures added and rekeyed IDs.
+3. The device association is `(web-a, si-a1, C1001)`. It attributes the
+   entire four-event session to A, including the pre-login product view.
+   Duration is 240 seconds, product views 1, conversion true. Checkout 95.00
+   remains an observation, with no confirmed digital revenue.
+4. The Finance release carries L1001 purchases of 46.00 (one), 75.00 (two)
+   and 50.00 (one), and two recognized 23.00 refunds against the 46.00 sale.
+   L2002 carries one 22.00 purchase. The mappings yield A
+   **171/46/125/4** and B **22/0/22/1** (sales/refunds/adjusted/purchases).
+   RFM uses pre-refund sales; `dim_customer` carries the independent financial
+   amounts. A's account grants marketing and analytics; B's lack of unanimous
+   grants denies those purposes. WAP publishes the dimension, graph, session
+   fact and Marketing control together; serving shows only eligible A.
+5. Evidence E104 verifies `C2002` to `L1001`. The same Finance release maps
+   to one profile at A's key: **193/46/147/5**. B's session restates to A, but
+   the merged profile cannot use A's consent for the other accounts. E105
+   revokes the bridge; the two groups and original keys return, with no
+   duplicated or lost money or sessions.
+6. Voiding the 46.00 sale makes both dependent refunds ineligible; a new
+   Finance release yields **147/0/147/4**. A later marketing revoke removes A
+   from serving after publication without altering retained financial facts.
+   A failed publication leaves only the previous lease, which expires.
+7. Replay pins the earlier Bronze, evidence and registry. The original
+   Finance fixture is retained in a separate scratch database; running the
+   historical candidate there yields the initial profiles without changing
+   current Marketing. A recorded ID does not substitute for retained data.
+
 ## Out of scope (P2 / ADR)
 
 - Probabilistic device graph and cross-device inference
 - Email / PII ingest (`email_hashed` column reserved; no hash pipeline yet)
-- Automated consent revocation — not implemented; `marketing_consent` is the gate on Customer 360
+- Production issuer/IAM, availability targets and revocation latency from source
 - identity_graph TTL enforcement (data freshness — old relationships should expire)

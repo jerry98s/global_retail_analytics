@@ -1,19 +1,20 @@
 # Spark jobs
 
 Spark runs **one** workload on the existing EMR cluster (ADR-010): identity
-resolution with GraphFrames. Flink still owns all streaming; dbt still owns
+resolution with bounded union-find. Flink still owns all streaming; dbt still owns
 all Gold marts. Do not add Spark Streaming or Spark SQL marts without
 revisiting ADR-006.
 
 ## identity_resolution/
 
-`identity_resolution_job.py` — PySpark + GraphFrames batch job:
+`identity_resolution_job.py` — PySpark batch job:
 
 - Reads bronze `clickstream_events` (Iceberg, Hadoop catalog) and POS loyalty
   IDs (batch Parquet prefix).
 - Builds one edge type, `verified_loyalty_link`, from v1.3 logins verified to
-  a loyalty card (ADR-003), and runs GraphFrames `connectedComponents` (no hop
-  bound). Devices are never nodes.
+  a loyalty card in simulator mode. Authoritative runs use the pinned relationship
+  manifest. Union-find processes active links, and Spark maps standalone IDs to
+  themselves. Devices stay in the attribution path.
 - Writes `silver.identity_resolution` (consumed by dbt as a source),
   `silver.identity_edges`, `silver.loyalty_link_claims` (every claim, verified
   or not) and `silver.device_session_associations` (signed-in intervals per
@@ -31,9 +32,9 @@ revisiting ADR-006.
 `graph_logic.py` — engine-independent source of truth for the rules (identifier
 normalization, the
 merge edge, device-session associations, representative priority,
-confidence/method mapping, deterministic `customer_key` formula matching dbt's
-`generate_customer_key`). Covered by `tests/unit/test_spark_identity_resolution.py`;
-CI also executes the real DataFrame/GraphFrames path through
+confidence and resolution methods). The local identity lifecycle uses a retained
+warehouse-key registry. Covered by `tests/unit/test_spark_identity_resolution.py`;
+CI also executes the real Spark DataFrame path through
 `tests/integration/verify_spark_identity.py`.
 
 `generate_fixture.py` — regenerates
@@ -44,12 +45,12 @@ CI also executes the real DataFrame/GraphFrames path through
 ## Cloud
 
 The EMR submit lives on `main`. The marketing DAG on that branch submits the
-same job hourly. Packages: Iceberg runtime 1.4.3 and GraphFrames 0.8.3-spark3.4-s_2.12.
+same job hourly. Packages: Iceberg runtime 1.4.3 and the existing Kafka connectors.
 
 ## Local (laptop)
 
 On `local-testing-version`, the same job runs in the Spark 3.4.1 Docker
-image (`infra/docker/spark`, Iceberg 1.4.3 + GraphFrames 0.8.3 baked in)
+image (`infra/docker/spark`, Iceberg 1.4.3 baked in)
 against `.local/iceberg`. No host Spark or JDK:
 
 ```powershell

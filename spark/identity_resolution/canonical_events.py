@@ -116,9 +116,9 @@ def partition_coverage(raw: DataFrame) -> DataFrame:
                  F.max('kafka_timestamp').alias('last_kafka_ts')))
 
 
-def write_exports(canonical, invalid, duplicates, root: str, stream: str, run_id: str) -> None:
+def write_exports(canonical, invalid, duplicates, root: str, stream: str, run_id: str, *, activate: bool = True) -> None:
     for suffix, frame in [('events', canonical), ('quarantine', invalid), ('duplicates', duplicates)]:
-        publish(frame, root, f'{stream}_{suffix}', run_id)
+        publish(frame, root, f'{stream}_{suffix}', run_id, activate=activate)
 
 
 def log_stage(stage: str, started: float, **fields) -> None:
@@ -130,7 +130,8 @@ def log_stage(stage: str, started: float, **fields) -> None:
 def promote_events(spark, bronze_catalog: str, silver_catalog: str, root: str,
                    run_id: str | None = None,
                    streams: tuple[str, ...] = ('clickstream', 'inventory'),
-                   snapshots: dict | None = None, *, pins: dict | None = None) -> dict[str, DataFrame]:
+                   snapshots: dict | None = None, *, pins: dict | None = None,
+                   defer_clickstream_activation: bool = False) -> dict[str, DataFrame]:
     """Pin each source snapshot, persist outputs, then return canonical sources.
 
     ``streams`` limits the rebuild: hourly identity skips inventory, and the
@@ -173,7 +174,8 @@ def promote_events(spark, bronze_catalog: str, silver_catalog: str, root: str,
                 gaps = offset_gaps(raw)
                 gaps.writeTo(f'{silver_catalog}.silver.inventory_offset_gaps').using('iceberg').createOrReplace()
                 publish(gaps, root, 'inventory_offset_gaps', run_id)
-            write_exports(*frames, root, stream, run_id)
+            write_exports(*frames, root, stream, run_id,
+                          activate=not (stream == "clickstream" and defer_clickstream_activation))
             scanned = snapshot_bytes(spark, pinned)
             print(json.dumps(dict(stream=stream, bronze_snapshot_id=pinned.snapshot_id,
                                   input_rows=input_rows, input_bytes=scanned, canonical_rows=counts[0],
@@ -181,7 +183,8 @@ def promote_events(spark, bronze_catalog: str, silver_catalog: str, root: str,
                                   payload_conflict_rows=frames[2].filter(
                                       F.col('duplicate_kind') == 'payload_conflict').count()),
                              sort_keys=True))
-            log_stage(stream + '_promote', started, input_rows=input_rows, input_bytes=scanned)
+            log_stage(stream + '_promote', started, input_rows=input_rows, input_bytes=scanned,
+                      canonical_rows=counts[0], invalid_rows=counts[1], duplicate_rows=counts[2])
         finally:
             for frame in frames:
                 frame.unpersist()

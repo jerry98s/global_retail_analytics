@@ -47,11 +47,11 @@ before any fact table joins. Merging is deterministic and evidence-based:
 ## Implementation (engine revisited by ADR-010)
 
 Identity resolution is **graph-based connected components**. Since ADR-010
-the graph runs in a Spark GraphFrames batch job; dbt keeps a thin view over
+the graph runs in a Spark batch job; dbt keeps a thin view over
 its Iceberg output.
 
 ```
-spark/identity_resolution (GraphFrames connectedComponents)
+spark/identity_resolution (union-find)
   → silver.identity_resolution        one row per loyalty_id / customer_id
   → silver.identity_edges             verified loyalty links that merged
   → silver.loyalty_link_claims        every login naming a card (audit)
@@ -67,13 +67,15 @@ marketing.identity_graph        full rebuild each run
 | Node | Source |
 |---|---|
 | `loyalty:{id}` | POS loyalty ids and the loyalty side of verified links |
-| `customer:{id}` | Clickstream accounts |
+| `customer:{id}` | Clickstream accounts and accounts in verified relationship evidence |
 
 | Edge type | Rule |
 |---|---|
-| `verified_loyalty_link` | A v1.3 login by `customer_id` with `loyalty_id` and `loyalty_link_verified: true`. One edge per (loyalty, account); the evidence event is the earliest verifying login. |
+| `verified_loyalty_link` | The pinned authority history contains an active verification for `(loyalty_id, customer_id)` as of the execution clock. v1.3 login flags create edges only in the explicit local simulator mode. |
 
 Two accounts verified to the same card join one component through that card.
+Revoke or correct a relationship to remove its edge; full connectivity is
+recomputed, so alternate paths continue to connect components.
 
 ### Component representative
 
@@ -82,7 +84,8 @@ Priority-ordered minimum node in each connected component:
 1. `loyalty:*` (anchor preference — stablest identifier)
 2. `customer:*` (authenticated account)
 
-All nodes in the same component share the representative's `customer_key`.
+All nodes in the same component share the representative's registry
+`customer_key`; see the [lifecycle amendment](ADR-010-amendment-customer-identity-lifecycle.md).
 
 ### Device-session associations
 
@@ -107,7 +110,7 @@ The original dbt implementation used a configurable N-hop SQL closure
 (default **6**) because true Union-Find is not native to Redshift SQL. That
 bound was a correctness ceiling — deeper chains silently failed to merge —
 and each extra hop cost a combinatorial join. ADR-010 moved the graph to
-Spark GraphFrames `connectedComponents` on the existing EMR cluster: no hop
+Spark with union-find on the existing EMR cluster: no hop
 bound, linear-ish scaling in edges. The rules (edge evidence, rep priority,
 confidence/method, customer_key formula) live in
 `spark/identity_resolution/graph_logic.py`.
@@ -121,16 +124,14 @@ A simple `JOIN ON loyalty_id` misses:
 3. Changes over time: a newly verified link rekeys an account, and
    `int_identity_changes` shows exactly which identifiers moved
 
-## PDPA Compliance Notes
+## Purpose and privacy boundaries
 
-- Raw email never stored in DW (hashed only: SHA-256)
-- `marketing_consent` and `analytics_consent` stored on `dim_customer`, each
-  from the customer's latest explicit statement for that purpose; with no
-  statement, false (loyalty membership is not consent)
-- Consent revocation triggers: removal from identity_graph,
-  nullification of PII fields, deletion log for audit
-- Probabilistic matching requires explicit consent — deferred
-- Devices never merge customers, so a shared tablet cannot join two people
+Consent belongs to the account that made an explicit statement for a
+specific purpose. A grant does not transfer across connected accounts.
+Marketing requires every account to grant and applies a bounded serving
+lease. Revocation does not erase identity relationships or legally required
+Finance records. The views do not implement deletion, anonymization,
+retention or regulatory compliance; see the [consent policy](../data-model/customer-consent.md).
 
 ## Consequences
 
@@ -148,7 +149,7 @@ A simple `JOIN ON loyalty_id` misses:
   are reprocessed
 - Customers who only ever browsed under pre-1.3 events are not merged with
   their loyalty card until they log in with a verified link
-- The Spark GraphFrames job is the most sensitive step in the DAG
+- The Spark job is the most sensitive step in the DAG
 - Any breach of identity_graph is a PDPA reportable incident
 - Retention policy: identity_graph records expire 2 years after last_seen_at
   (TTL enforcement still pending — see identity-resolution.md out-of-scope)

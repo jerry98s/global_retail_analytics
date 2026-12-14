@@ -75,7 +75,7 @@ be run as `restate` (with the affected business-date range) or `full_rebuild`.
 
 These produce isolated Silver candidates, not an operator-controlled Gold
 replacement. The restatement impact export lists store/product pairs or
-clickstream sessions observed in the requested date range, with their
+client-scoped clickstream sessions observed in the requested date range, with their
 earliest in-range business date. It is not a changed-row diff. An inventory
 correction can change every subsequent balance for a product/store pair.
 After assessing the change, the ordinary
@@ -90,6 +90,30 @@ unchanged and do not select a streaming Bronze snapshot.
 The old `-Task replay` runs Spark and dbt twice on current inputs and writes
 the normal shared Silver and pending tables. It tests repeatability, not
 historical replay. Use it only on a disposable demo lake.
+
+### Customer 360
+
+The hourly Spark attempt pins the raw table UUID and snapshot ID, committed
+POS loyalty manifest, relationship manifest digest and effective UTC clock,
+and starting customer-key registry generation. Its completion records the
+assignment digest, exact Iceberg snapshots and Parquet file sets. A replay
+uses the original inputs, checks the rule/contract digests, and compares
+canonical records and the mapping if original outputs are retained. It
+doesn't append keys to the live registry. Runs before these inputs were
+recorded cannot be replayed as exact Customer 360 identity runs.
+
+The grouped Silver pointer is authoritative for local loading. If a candidate
+fails, keep loading the preceding pointer; do not repair an individual table
+manifest by choosing the newest run by filename. Spark completion is distinct
+from Marketing WAP; verify `control.customer_360_publication` and the matching
+warehouse receipt for the published Spark attempt and consumed Finance ID.
+If the publish failed, the prior lease remains in effect until it expires.
+
+The Finance ID in a receipt is lineage, not an archive. Exact historical Gold
+replay requires a retained copy of that Finance release and its reference data,
+restored into a separate scratch warehouse. Verify the Finance control ID
+before building there. If that data was overwritten, report an unavailable
+dependency; running against today's Finance is a latest-data restatement.
 
 ## Retention and interruption
 

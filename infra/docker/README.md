@@ -9,7 +9,7 @@ Local Docker images for Kafka, Flink, and Spark.
 | `compose/docker-compose.yml` | Local dev stack: Zookeeper + Kafka + schema-registry + Flink JobManager/TaskManager. Iceberg warehouse bind-mounted at repo `.local/iceberg` → `/tmp/iceberg` (dbt reuses these Parquet files). Profile `spark` adds a one-shot `spark-identity` service (not started by `up`). |
 | `compose/docker-compose.dashboard.yml` | Optional overlay: Streamlit dashboard reading the same host Iceberg dir. |
 | `flink/Dockerfile` | Local Flink 1.17.1 image, pinned to match EMR 6.15.0. Installs Iceberg + Kafka + Hadoop-AWS + AWS SDK connector JARs. |
-| `spark/Dockerfile` | Local Spark 3.4.1 image for the GraphFrames identity job (ADR-010). Iceberg 1.4.3 + GraphFrames 0.8.3 JARs baked in. |
+| `spark/Dockerfile` | Local Spark 3.4.1 image for the Spark identity job (ADR-010). Iceberg 1.4.3 runtime baked in. |
 | `flink/versions.env` | Source of truth for the Iceberg, Kafka, Hadoop-AWS, and AWS SDK pins. The Dockerfile must match it (`tests/unit/test_flink_connector_versions.py`). |
 | `../../dashboard/Dockerfile` | Streamlit app image (co-located with the app, not under this dir — standard practice). |
 

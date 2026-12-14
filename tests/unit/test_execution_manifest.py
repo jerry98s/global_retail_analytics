@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import pytest
 
 from scripts.local.load_iceberg_to_duckdb import _EXPORTS, _pin_consumer_exports
-from spark.identity_resolution.execution_manifest import ExecutionRegistry
+from spark.identity_resolution.execution_manifest import CustomerKeyRevisions, ExecutionRegistry
 from spark.identity_resolution.kafka_frontier import PartitionFrontier, PublishedFrontier
 from spark.identity_resolution.replay_inputs import CoverageInputs, isolated_paths, validate_intent
 
@@ -61,6 +61,23 @@ def test_registry_s3_uses_only_conditional_create():
     assert registry.read("INV-R1", "inputs") == _attempt()
     with pytest.raises(ValueError, match="Invalid execution ID"):
         registry.read("../INV-R1", "inputs")
+
+
+def test_key_registry_keeps_pinned_versions_and_rejects_competing_allocations(tmp_path):
+    registry = CustomerKeyRevisions(tmp_path.as_uri())
+    assert registry.head() == (0, {})
+    assert registry.append(0, {}, {}) == 1
+    initial = {"loyalty:L1001": 10}
+    assert registry.append(1, {}, initial) == 2
+    with pytest.raises(FileExistsError):
+        registry.append(1, {}, {"loyalty:L2002": 10})
+    extended = {**initial, "loyalty:L2002": 100_000_001}
+    assert registry.append(2, initial, extended) == 3
+    assert registry.head() == (3, extended)
+    assert registry.read(2) == initial
+    assert registry.append(3, extended, extended) == 3
+    with pytest.raises(ValueError, match="cannot replace"):
+        registry.append(3, extended, {"loyalty:L2002": 100_000_001})
 
 
 def test_coverage_roundtrip_preserves_boundaries_and_original_clock():

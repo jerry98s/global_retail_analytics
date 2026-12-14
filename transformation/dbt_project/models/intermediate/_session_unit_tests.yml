@@ -1,11 +1,10 @@
 unit_tests:
   - name: int_session_reconstruction_attributes_only_single_account_instances
     description: >
-      si-1 has one account, so all three events, including the product view
-      before the login, belong to C1's customer. si-2 has two accounts
-      (ambiguous) and si-3 none (anonymous); both keep customer_key NULL.
-      Pre-1.3 events form one legacy session per (client_id, session_id)
-      and stay anonymous even when they carry a customer_id.
+      An instance reused across clients does not mix accounts or events.
+      The first checkout wins as one order/value pair, including timestamp ties
+      and retries with a larger value. Legacy sessions stay anonymous and
+      delimiter-containing legacy tuples do not collide.
     model: int_session_reconstruction
     given:
       - input: ref('stg_clickstream_events')
@@ -18,9 +17,17 @@ unit_tests:
           - {event_id: e6, event_type: page_view, event_time: "2026-11-07 12:00:00", session_id: s-3, session_instance_id: si-3, client_id: c3, platform: ios}
           - {event_id: e7, event_type: page_view, event_time: "2026-11-07 09:00:00", session_id: s-old, client_id: c4, customer_id: C1, platform: web}
           - {event_id: e8, event_type: page_view, event_time: "2026-11-07 09:50:00", session_id: s-old, client_id: c4, customer_id: C1, platform: web}
+          - {event_id: e9, event_type: checkout, event_time: "2026-11-07 10:02:00", session_id: s-1, session_instance_id: si-1, client_id: c1, platform: web, properties: '{"order_id": "O2", "cart_value": "999.00"}'}
+          - {event_id: retry, event_type: checkout, event_time: "2026-11-07 10:05:00", session_id: s-1, session_instance_id: si-1, client_id: c1, platform: web, properties: '{"order_id": "O1", "cart_value": "500.00"}'}
+          - {event_id: other-client, event_type: page_view, event_time: "2026-11-07 10:00:00", session_id: s-1, session_instance_id: si-1, client_id: c2, platform: web}
+          - {event_id: reused-legacy-key, event_type: page_view, event_time: "2026-11-07 10:00:00", session_id: s-new, session_instance_id: "legacy:c4:s-old", client_id: c4, platform: web}
+          - {event_id: colon-client, event_type: page_view, event_time: "2026-11-07 10:00:00", session_id: c, client_id: "a:b", platform: web}
+          - {event_id: colon-session, event_type: page_view, event_time: "2026-11-07 10:00:00", session_id: "b:c", client_id: a, platform: web}
+          - {event_id: oversize, event_type: checkout, event_time: "2026-11-07 10:00:00", session_id: s-4, session_instance_id: si-4, client_id: c3, platform: ios, properties: '{"order_id": "ORDER-ABCDEF123456", "cart_value": 1000000000000}'}
       - input: source('silver', 'device_session_associations')
         rows:
           - {client_id: c1, session_instance_id: si-1, customer_id: C1}
+          - {client_id: c2, session_instance_id: si-1, customer_id: C2}
           - {client_id: c2, session_instance_id: si-2, customer_id: C2}
           - {client_id: c2, session_instance_id: si-2, customer_id: C3}
       - input: ref('int_identity_resolution')
@@ -33,7 +40,12 @@ unit_tests:
           - {date_key: 20261107, full_date: "2026-11-07"}
     expect:
       rows:
-        - {session_id: si-1, customer_key: 100, attribution_status: attributed, is_legacy: false, event_count: 3, converted: true, order_id: O1, session_date_key: 20261107}
-        - {session_id: si-2, customer_key: null, attribution_status: ambiguous, is_legacy: false, event_count: 2, converted: false, order_id: null, session_date_key: 20261107}
-        - {session_id: si-3, customer_key: null, attribution_status: anonymous, is_legacy: false, event_count: 1, converted: false, order_id: null, session_date_key: 20261107}
-        - {session_id: "legacy:c4:s-old", customer_key: null, attribution_status: anonymous, is_legacy: true, event_count: 2, converted: false, order_id: null, session_date_key: 20261107}
+        - {session_id: "instance:V2:c1;V4:si-1;", customer_key: 100, attribution_status: attributed, is_legacy: false, event_count: 5, converted: true, order_id: O1, conversion_value: 42.50, session_date_key: 20261107}
+        - {session_id: "instance:V2:c2;V4:si-1;", customer_key: 200, attribution_status: attributed, is_legacy: false, event_count: 1, converted: false, order_id: null, conversion_value: null, session_date_key: 20261107}
+        - {session_id: "instance:V2:c2;V4:si-2;", customer_key: null, attribution_status: ambiguous, is_legacy: false, event_count: 2, converted: false, order_id: null, conversion_value: null, session_date_key: 20261107}
+        - {session_id: "instance:V2:c3;V4:si-3;", customer_key: null, attribution_status: anonymous, is_legacy: false, event_count: 1, converted: false, order_id: null, conversion_value: null, session_date_key: 20261107}
+        - {session_id: "legacy:c4:s-old", customer_key: null, attribution_status: anonymous, is_legacy: true, event_count: 2, converted: false, order_id: null, conversion_value: null, session_date_key: 20261107}
+        - {session_id: "instance:V2:c4;V15:legacy:c4:s-old;", customer_key: null, attribution_status: anonymous, is_legacy: false, event_count: 1, converted: false, order_id: null, conversion_value: null, session_date_key: 20261107}
+        - {session_id: "legacy_encoded:V3:a:b;V1:c;", customer_key: null, attribution_status: anonymous, is_legacy: true, event_count: 1, converted: false, order_id: null, conversion_value: null, session_date_key: 20261107}
+        - {session_id: "legacy_encoded:V1:a;V3:b:c;", customer_key: null, attribution_status: anonymous, is_legacy: true, event_count: 1, converted: false, order_id: null, conversion_value: null, session_date_key: 20261107}
+        - {session_id: "instance:V2:c3;V4:si-4;", customer_key: null, attribution_status: anonymous, is_legacy: false, event_count: 1, converted: true, order_id: "ORDER-ABCDEF123456", conversion_value: null, session_date_key: 20261107}

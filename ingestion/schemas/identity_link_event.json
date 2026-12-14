@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://retail-platform/schemas/identity-link-event/v1.0.0",
+  "title": "Local Identity Link Evidence Manifest",
+  "description": "Complete release of local account-to-loyalty decisions. The operator supplies a separate SHA-256 pin for the exact UTF-8 bytes; the source label is not authentication. Browser events and claims are not this input.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "source", "manifest_version", "events"],
+  "properties": {
+    "schema_version": { "const": "1.0.0" },
+    "source": { "const": "local-loyalty-authority" },
+    "manifest_version": { "type": "integer", "minimum": 1 },
+    "events": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/event" },
+      "description": "Input order is immaterial. Identical normalized retries are ignored; conflicting event IDs or pair revisions invalidate the release."
+    }
+  },
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "pattern": "^\\S(?:[\\s\\S]*\\S)?(?![\\s\\S])",
+      "not": { "pattern": "[\\u0000-\\u001f\\u007f\\ud800-\\udfff]" }
+    },
+    "effective_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])(?![\\s\\S])",
+      "description": "Offset required, precision at most microseconds. Effective time orders decisions; a higher revision wins ties for the same pair."
+    },
+    "relationship": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["customer_id", "loyalty_id", "revision"],
+      "properties": {
+        "customer_id": { "$ref": "#/$defs/identifier" },
+        "loyalty_id": { "$ref": "#/$defs/identifier" },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Authority-assigned revision unique for this customer_id/loyalty_id pair within the manifest."
+        }
+      }
+    },
+    "event": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["event_id", "effective_at", "operation", "relationship"],
+          "properties": {
+            "event_id": { "$ref": "#/$defs/identifier" },
+            "effective_at": { "$ref": "#/$defs/effective_at" },
+            "operation": { "enum": ["verify", "revoke"] },
+            "relationship": { "$ref": "#/$defs/relationship" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Atomically revoke from_relationship and verify to_relationship at the same effective_at. The two pairs must differ.",
+          "additionalProperties": false,
+          "required": ["event_id", "effective_at", "operation", "from_relationship", "to_relationship"],
+          "properties": {
+            "event_id": { "$ref": "#/$defs/identifier" },
+            "effective_at": { "$ref": "#/$defs/effective_at" },
+            "operation": { "const": "correct" },
+            "from_relationship": { "$ref": "#/$defs/relationship" },
+            "to_relationship": { "$ref": "#/$defs/relationship" }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -608,7 +608,7 @@ finally:
         con.close()
 "@
     }
-    $checkpointDir = Join-Path $RepoRoot '.local\graphframes-checkpoints'
+    $checkpointDir = Join-Path $RepoRoot '.local\spark-identity-checkpoints'
     New-Item -ItemType Directory -Force -Path $checkpointDir | Out-Null
     Invoke-SparkContainerLocal (Get-SparkEnvironment -RunMode scheduled)
 }
@@ -683,7 +683,9 @@ con = duckdb.connect(r'$(Join-Path $DbtDir 'local_retail.duckdb')')
 try:
     for schema in {s for s, _ in tables}:
         con.execute(f'CREATE SCHEMA IF NOT EXISTS {schema}')
-    result = publish_gold(con, tables, dialect='duckdb')
+    result = publish_gold(
+        con, tables, dialect='duckdb', allow_untracked_spark='$DbtSource' == 'seeds',
+    )
     print('WAP published:', result['published'])
     if ('control', 'inventory_publication') in tables:
         from orchestration.airflow.plugins.inventory_frontier import (
@@ -725,7 +727,7 @@ function Invoke-AuditAndPublishLocal {
                 Invoke-ProjectDbt @(
                     'run', '--profiles-dir', '.', '--target', 'local', '--vars', $vars,
                     '--select', 'int_customer_financial_activity', 'int_rfm_scoring',
-                    'dim_customer', 'customer_segments'
+                    'dim_customer', 'customer_segments', 'customer_360_publication'
                 ) -ExecutionId $ExecutionId
             }
             $testArgs = @('test', '--profiles-dir', '.', '--target', 'local', '--vars', $vars)
@@ -960,7 +962,7 @@ try {
             }
         }
         "spark" {
-            Invoke-Step "Spark GraphFrames identity resolution (Docker Spark 3.4.1)" {
+            Invoke-Step "Spark identity resolution (Docker Spark 3.4.1)" {
                 Invoke-SparkIdentityLocal
             }
         }

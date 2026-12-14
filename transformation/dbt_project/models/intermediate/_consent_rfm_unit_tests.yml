@@ -27,16 +27,26 @@ unit_tests:
 
   - name: int_consent_events_keeps_only_sourced_v13_statements
     description: >
-      e1 states both purposes, so it yields two rows; e2 revokes marketing.
-      e3 is pre-1.3 and e4 has no consent_source, so neither is a statement.
+      Accept sourced v1.3+ booleans from identified accounts only. Ignore
+      legacy envelopes even with an instance id, missing or blank sources,
+      strings masquerading as booleans, and anonymous/unmapped events.
     model: int_consent_events
     given:
       - input: ref('stg_clickstream_events')
         rows:
-          - {event_id: e1, event_time: "2026-11-07 10:00:00", customer_id: C1, session_instance_id: si-1, properties: '{"marketing_consent": true, "analytics_consent": true, "consent_source": "login_prompt"}'}
-          - {event_id: e2, event_time: "2026-11-07 11:00:00", customer_id: C1, session_instance_id: si-2, properties: '{"marketing_consent": false, "consent_source": "preference_center"}'}
-          - {event_id: e3, event_time: "2026-11-07 12:00:00", customer_id: C1, properties: '{"marketing_consent": true}'}
-          - {event_id: e4, event_time: "2026-11-07 13:00:00", customer_id: C1, session_instance_id: si-3, properties: '{"marketing_consent": true}'}
+          - {event_id: e1, event_time: "2026-11-07 10:00:00", customer_id: C1, session_instance_id: si-1, schema_version: "1.3.0", properties: '{"marketing_consent": true, "analytics_consent": true, "consent_source": "login_prompt"}'}
+          - {event_id: e2, event_time: "2026-11-07 11:00:00", customer_id: C1, session_instance_id: si-2, schema_version: "1.10.0", properties: '{"marketing_consent": false, "consent_source": "preference_center"}'}
+          - {event_id: e3, event_time: "2026-11-07 12:00:00", customer_id: C1, session_instance_id: si-3, schema_version: "1.2.9", properties: '{"marketing_consent": true, "consent_source": "login_prompt"}'}
+          - {event_id: e4, event_time: "2026-11-07 12:00:00", customer_id: C1, session_instance_id: si-4, schema_version: "1.3.0", properties: '{"marketing_consent": true}'}
+          - {event_id: e5, event_time: "2026-11-07 12:00:00", customer_id: C1, session_instance_id: si-5, schema_version: "1.3.0", properties: '{"marketing_consent": true, "consent_source": " "}'}
+          - {event_id: e6, event_time: "2026-11-07 12:00:00", customer_id: C1, session_instance_id: si-6, schema_version: "1.3.0", properties: '{"marketing_consent": "true", "consent_source": "login_prompt"}'}
+          - {event_id: e7, event_time: "2026-11-07 12:00:00", customer_id: C1, schema_version: "1.3.0", properties: '{"marketing_consent": true, "consent_source": "login_prompt"}'}
+          - {event_id: e8, event_time: "2026-11-07 12:00:00", session_instance_id: si-8, schema_version: "1.3.0", properties: '{"marketing_consent": true, "consent_source": "login_prompt"}'}
+          - {event_id: e9, event_time: "2026-11-07 12:00:00", customer_id: C9, session_instance_id: si-9, schema_version: "1.3.0", properties: '{"marketing_consent": true, "consent_source": "login_prompt"}'}
+          - {event_id: e10, event_time: "2026-11-07 12:00:00", customer_id: C1, session_instance_id: si-10, schema_version: "1.3.0", properties: '{"marketing_consent": true, "consent_source": 1}'}
+          - {event_id: e11, event_time: "2026-11-07 12:00:00", customer_id: C1, session_instance_id: si-11, schema_version: "2", properties: '{"marketing_consent": true, "consent_source": "login_prompt"}'}
+          - {event_id: e12, customer_id: C1, session_instance_id: si-12, schema_version: "1.3.0", properties: '{"marketing_consent": true, "consent_source": "login_prompt"}'}
+          - {event_id: e13, event_time: "2026-11-07 12:00:00", customer_id: C1, session_instance_id: si-13, schema_version: "1.3.0", properties: 'invalid JSON'}
       - input: ref('int_identity_resolution')
         rows:
           - {identifier_type: customer_id, identifier_value: C1, customer_key: 100}
@@ -46,13 +56,12 @@ unit_tests:
         - {event_id: e1, customer_key: 100, purpose: analytics, is_granted: true, consent_source: login_prompt}
         - {event_id: e2, customer_key: 100, purpose: marketing, is_granted: false, consent_source: preference_center}
 
-  - name: int_customer_consent_latest_statement_wins_per_purpose
+  - name: int_customer_consent_requires_every_account_per_purpose
     description: >
-      100 opted in, then revoked marketing only. 200 is a merge of two
-      accounts: the later statement (from the second account) wins. 300 only
-      stated analytics, so marketing stays NULL (no statement). 400 granted
-      and revoked marketing at the same instant; the revoke wins even though
-      the grant has the larger event_id.
+      A later grant by a different account cannot override a linked revoke.
+      A same-account tie favors the revoke, but an account can later re-grant.
+      Two grants allow marketing, but one analytics grant cannot speak for
+      both accounts. Loyalty-only and never-stated purposes are denied.
     model: int_customer_consent
     given:
       - input: ref('int_consent_events')
@@ -66,31 +75,57 @@ unit_tests:
           union all select 'e3', cast('2026-11-07 10:00:00' as timestamp), 'C3', 300, 'analytics', false, 'login_prompt'
           union all select 'e4a', cast('2026-11-07 10:00:00' as timestamp), 'C4', 400, 'marketing', false, 'preference_center'
           union all select 'e4b', cast('2026-11-07 10:00:00' as timestamp), 'C4', 400, 'marketing', true, 'login_prompt'
+          union all select 'e5a', cast('2026-11-07 11:00:00' as timestamp), 'C5A', 500, 'marketing', true, 'login_prompt'
+          union all select 'e5b', cast('2026-11-07 12:00:00' as timestamp), 'C5B', 500, 'marketing', true, 'preference_center'
+          union all select 'e5b', cast('2026-11-07 12:00:00' as timestamp), 'C5B', 500, 'analytics', true, 'preference_center'
+          union all select 'e7a', cast('2026-11-07 09:00:00' as timestamp), 'C7', 700, 'marketing', false, 'login_prompt'
+          union all select 'e7b', cast('2026-11-07 10:00:00' as timestamp), 'C7', 700, 'marketing', true, 'preference_center'
+      - input: ref('int_identity_resolution')
+        rows:
+          - {identifier_type: customer_id, identifier_value: C1, customer_key: 100}
+          - {identifier_type: customer_id, identifier_value: CA, customer_key: 200}
+          - {identifier_type: customer_id, identifier_value: CB, customer_key: 200}
+          - {identifier_type: loyalty_id, identifier_value: L2, customer_key: 200}
+          - {identifier_type: customer_id, identifier_value: C3, customer_key: 300}
+          - {identifier_type: customer_id, identifier_value: C4, customer_key: 400}
+          - {identifier_type: customer_id, identifier_value: C5A, customer_key: 500}
+          - {identifier_type: customer_id, identifier_value: C5B, customer_key: 500}
+          - {identifier_type: loyalty_id, identifier_value: L6, customer_key: 600}
+          - {identifier_type: customer_id, identifier_value: C7, customer_key: 700}
+          - {identifier_type: customer_id, identifier_value: C8, customer_key: 800}
     expect:
       rows:
-        - {customer_key: 100, marketing_consent: false, marketing_consent_source: preference_center, analytics_consent: true}
-        - {customer_key: 200, marketing_consent: true, marketing_consent_source: preference_center, analytics_consent: null}
-        - {customer_key: 300, marketing_consent: null, marketing_consent_source: null, analytics_consent: false}
-        - {customer_key: 400, marketing_consent: false, marketing_consent_source: preference_center, analytics_consent: null}
+        - {customer_key: 100, marketing_consent: false, marketing_consent_at: "2026-11-07 11:00:00", marketing_consent_source: preference_center, analytics_consent: true, analytics_consent_source: login_prompt, linked_account_count: 1, marketing_granted_account_count: 0, analytics_granted_account_count: 1}
+        - {customer_key: 200, marketing_consent: false, marketing_consent_at: "2026-11-07 09:00:00", marketing_consent_source: login_prompt, analytics_consent: false, analytics_consent_source: null, linked_account_count: 2, marketing_granted_account_count: 1, analytics_granted_account_count: 0}
+        - {customer_key: 300, marketing_consent: false, marketing_consent_at: null, marketing_consent_source: null, analytics_consent: false, analytics_consent_source: login_prompt, linked_account_count: 1, marketing_granted_account_count: 0, analytics_granted_account_count: 0}
+        - {customer_key: 400, marketing_consent: false, marketing_consent_at: "2026-11-07 10:00:00", marketing_consent_source: preference_center, analytics_consent: false, analytics_consent_source: null, linked_account_count: 1, marketing_granted_account_count: 0, analytics_granted_account_count: 0}
+        - {customer_key: 500, marketing_consent: true, marketing_consent_at: "2026-11-07 12:00:00", marketing_consent_source: preference_center, analytics_consent: false, analytics_consent_source: null, linked_account_count: 2, marketing_granted_account_count: 2, analytics_granted_account_count: 1}
+        - {customer_key: 600, marketing_consent: false, marketing_consent_at: null, marketing_consent_source: null, analytics_consent: false, analytics_consent_source: null, linked_account_count: 0, marketing_granted_account_count: 0, analytics_granted_account_count: 0}
+        - {customer_key: 700, marketing_consent: true, marketing_consent_at: "2026-11-07 10:00:00", marketing_consent_source: preference_center, analytics_consent: false, analytics_consent_source: null, linked_account_count: 1, marketing_granted_account_count: 1, analytics_granted_account_count: 0}
+        - {customer_key: 800, marketing_consent: false, marketing_consent_at: null, marketing_consent_source: null, analytics_consent: false, analytics_consent_source: null, linked_account_count: 1, marketing_granted_account_count: 0, analytics_granted_account_count: 0}
 
   - name: int_order_reconciliation_one_unconfirmed_row_per_order
     description: >
-      O1 was seen twice (a retry) in an attributed session and collapses to
-      one row at the first checkout time. O2 is from a legacy anonymous
-      session. POS has no order_id, so both are unconfirmed.
+      An order seen in two sessions, including at the same time, keeps the
+      first event's session, timestamp and value together. The same session
+      can observe more than one order. POS does not confirm any observation.
     model: int_order_reconciliation
     given:
       - input: ref('stg_clickstream_events')
         rows:
           - {event_id: e1, event_type: checkout, event_time: "2026-11-07 10:00:00", session_id: s-1, session_instance_id: si-1, client_id: c1, properties: '{"order_id": "O1", "cart_value": 42.5}'}
-          - {event_id: e2, event_type: checkout, event_time: "2026-11-07 10:05:00", session_id: s-1, session_instance_id: si-1, client_id: c1, properties: '{"order_id": "O1", "cart_value": 42.5}'}
+          - {event_id: e2, event_type: checkout, event_time: "2026-11-07 10:00:00", session_id: s-1, session_instance_id: si-1, client_id: c2, properties: '{"order_id": "O1", "cart_value": 999}'}
           - {event_id: e3, event_type: checkout, event_time: "2026-11-07 11:00:00", session_id: s-old, client_id: c4, properties: '{"order_id": "O2", "cart_value": 10}'}
           - {event_id: e4, event_type: page_view, event_time: "2026-11-07 11:01:00", session_id: s-old, client_id: c4, properties: '{}'}
+          - {event_id: e5, event_type: checkout, event_time: "2026-11-07 10:05:00", session_id: s-1, session_instance_id: si-1, client_id: c1, properties: '{"order_id": "O1", "cart_value": 500}'}
+          - {event_id: e6, event_type: checkout, event_time: "2026-11-07 10:10:00", session_id: s-1, session_instance_id: si-1, client_id: c1, properties: '{"order_id": "O3", "cart_value": 25}'}
       - input: ref('int_session_reconstruction')
         rows:
-          - {session_id: si-1, customer_key: 100, attribution_status: attributed}
+          - {session_id: "instance:V2:c1;V4:si-1;", customer_key: 100, attribution_status: attributed}
+          - {session_id: "instance:V2:c2;V4:si-1;", customer_key: 200, attribution_status: attributed}
           - {session_id: "legacy:c4:s-old", customer_key: null, attribution_status: anonymous}
     expect:
       rows:
-        - {order_id: O1, session_id: si-1, customer_key: 100, attribution_status: attributed, checkout_at: "2026-11-07 10:00:00", cart_value: 42.5, reconciliation_status: unconfirmed}
+        - {order_id: O1, session_id: "instance:V2:c1;V4:si-1;", customer_key: 100, attribution_status: attributed, checkout_at: "2026-11-07 10:00:00", cart_value: 42.5, reconciliation_status: unconfirmed}
         - {order_id: O2, session_id: "legacy:c4:s-old", customer_key: null, attribution_status: anonymous, checkout_at: "2026-11-07 11:00:00", cart_value: 10, reconciliation_status: unconfirmed}
+        - {order_id: O3, session_id: "instance:V2:c1;V4:si-1;", customer_key: 100, attribution_status: attributed, checkout_at: "2026-11-07 10:10:00", cart_value: 25, reconciliation_status: unconfirmed}

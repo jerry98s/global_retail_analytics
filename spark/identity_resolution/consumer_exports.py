@@ -40,7 +40,7 @@ def _spectrum_url(uri: str) -> str:
     return "s3://" + uri[len("s3a://"):] if uri.startswith("s3a://") else uri
 
 
-def publish(frame: DataFrame, root: str, name: str, run_id: str) -> str:
+def publish(frame: DataFrame, root: str, name: str, run_id: str, *, activate: bool = True) -> str:
     """Write ``frame`` as a new run of export ``name``; returns the run dir.
 
     Every row carries ``export_run_id`` (appended last, so positional Spectrum
@@ -54,8 +54,8 @@ def publish(frame: DataFrame, root: str, name: str, run_id: str) -> str:
     run_uri = f"{base_uri}/run={run_id}"
     frame.withColumn("export_run_id", F.lit(run_id)).write.mode("errorifexists").parquet(run_uri)
 
-    entries = export_entries(spark, run_uri)
-    _write_current(spark, f"{base_uri}/{MANIFEST}", {"entries": entries})
+    if activate:
+        activate_export(spark, root, name, export_entries(spark, run_uri))
     return run_uri
 
 
@@ -73,12 +73,35 @@ def export_entries(spark: SparkSession, run_uri: str) -> list[dict]:
     ]
 
 
-def publish_release(spark: SparkSession, root: str, stream: str, run_id: str, outputs: list[dict]) -> None:
+def activate_export(spark: SparkSession, root: str, name: str, files: list[dict]) -> None:
+    _write_current(spark, f"{root.rstrip('/')}/{name}/{MANIFEST}", {"entries": files})
+
+
+def publish_release(
+    spark: SparkSession, root: str, stream: str, run_id: str, outputs: list[dict], *, lineage: dict | None = None
+) -> None:
     """Single pointer for readers that can consume a complete stream release."""
     uri = f"{root.rstrip('/')}/releases/{stream}.json"
-    _write_current(spark, uri, {"execution_id": run_id, "exports": {
-        item["name"]: item["files"] for item in outputs
-    }})
+    _write_current(spark, uri, {
+        "execution_id": run_id, "exports": {item["name"]: item["files"] for item in outputs},
+        "published_at": datetime.now(timezone.utc).isoformat(),
+        "validation_status": "passed",
+        **({"lineage": lineage} if lineage is not None else {}),
+    })
+
+
+def read_release(spark: SparkSession, root: str, stream: str) -> dict | None:
+    uri = f"{root.rstrip('/')}/releases/{stream}.json"
+    local = _local_manifest_path(uri)
+    if local is not None:
+        try:
+            return json.loads(local.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+    path = _hadoop_path(spark, uri)
+    if not path.getFileSystem(spark._jsc.hadoopConfiguration()).exists(path):
+        return None
+    return json.loads("\n".join(spark.sparkContext.textFile(uri).collect()))
 
 
 def _local_manifest_path(uri: str) -> Path | None:

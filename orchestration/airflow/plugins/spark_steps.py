@@ -16,9 +16,11 @@ Kept free of Airflow imports so the rules are unit-testable offline.
 from __future__ import annotations
 
 import logging
+import re
+import shlex
 from datetime import datetime, timedelta
 from typing import Any
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 log = logging.getLogger(__name__)
 
@@ -27,13 +29,13 @@ log = logging.getLogger(__name__)
 # aws-msk-iam-auth (the version Flink uses) signs it into MSK with IAM.
 SPARK_PACKAGES = (
     "org.apache.iceberg:iceberg-spark-runtime-3.4_2.12:1.4.3,"
-    "graphframes:graphframes:0.8.3-spark3.4-s_2.12,"
     "org.apache.spark:spark-sql-kafka-0-10_2.12:3.4.1,"
     "software.amazon.msk:aws-msk-iam-auth:1.1.9"
 )
 PY_FILES = (
     "graph_logic.py,canonical_events.py,consumer_exports.py,event_contract.py,"
-    "kafka_frontier.py,pos_loyalty.py,execution_manifest.py,replay_inputs.py,snapshot_lineage.py"
+    "kafka_frontier.py,pos_loyalty.py,execution_manifest.py,replay_inputs.py,snapshot_lineage.py,"
+    "customer_keys.py,identity_link_events.py"
 )
 POOL = "emr_spark"
 SCHEDULED_MODES = ("hourly", "inventory")
@@ -44,6 +46,7 @@ IDLE_TIMEOUT = timedelta(hours=1)
 
 INVENTORY_WAIT_TASK_ID = "wait_spark_inventory_canonical"
 INVENTORY_OUTCOME_TASK_ID = "inventory_spark_outcome"
+SPARK_EXECUTION_XCOM = "spark_execution_id"
 # What the finance DAG leaves out when the inventory step did not finish:
 # inventory staging and intermediates, the inventory marts and their
 # descendants and tests, and the Silver run-id check. POS staging still runs.
@@ -81,7 +84,7 @@ def spark_step(mode: str) -> dict:
         "--bronze-warehouse {{ var.value.bronze_iceberg_warehouse }} "
         "--silver-warehouse {{ var.value.silver_iceberg_warehouse }} "
         f"{identity}"
-        "--checkpoint-dir s3://{{ var.value.checkpoints_bucket }}/graphframes/ "
+        "--checkpoint-dir s3://{{ var.value.checkpoints_bucket }}/spark-identity/ "
         f"{kafka}"
     )
     return {
@@ -132,7 +135,9 @@ def wait_spark_idle_task(cluster_id: str, **_: Any) -> bool:
     return not active
 
 
-def _with_logical_run(step: dict, dag_run: Any, logical_date: datetime) -> dict:
+def _with_logical_run(
+    step: dict, dag_run: Any, logical_date: datetime, execution_id: str | None = None,
+) -> dict:
     # Match the DAG metadata ID. Never interpolate a raw Airflow run ID into
     # Bash: manually triggered run IDs need not be shell-safe.
     logical_run_id = uuid5(NAMESPACE_URL, f"{dag_run.dag_id}:{dag_run.run_id}")
@@ -142,21 +147,53 @@ def _with_logical_run(step: dict, dag_run: Any, logical_date: datetime) -> dict:
         f"{command.rstrip()} --logical-run-id {logical_run_id} "
         f"--logical-date {logical_date.date().isoformat()}"
     )
+    if execution_id is not None:
+        command = f"{command} --execution-id {execution_id}"
     return {**step, "HadoopJarStep": {**hadoop_step, "Args": [*runner, command]}}
 
 
+def _with_identity_authority(step: dict, uri: str, digest: str) -> dict:
+    if not uri.startswith(("s3://", "s3a://")) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("Hourly identity requires an S3 authority manifest and a separately configured SHA-256 pin")
+    jar = step["HadoopJarStep"]
+    *runner, command = jar["Args"]
+    command += f" --identity-link-manifest {shlex.quote(uri)} --identity-link-sha256 {digest}"
+    return {**step, "HadoopJarStep": {**jar, "Args": [*runner, command]}}
+
+
 def submit_spark_step_task(
-    cluster_id: str, steps: list[dict], *, reconcile_inventory: bool = False, **context: Any
+    cluster_id: str,
+    steps: list[dict],
+    *,
+    reconcile_inventory: bool = False,
+    track_execution_attempt: bool = False,
+    identity_link_manifest: str = "",
+    identity_link_sha256: str = "",
+    **context: Any,
 ) -> list[str]:
     """PythonOperator callable run in the emr_spark pool. XCom is the step id list."""
     import boto3
 
-    steps = [_with_logical_run(step, context["dag_run"], context["logical_date"]) for step in steps]
+    if track_execution_attempt and len(steps) != 1:
+        raise ValueError("A tracked Spark attempt requires exactly one EMR step")
+    execution_id = uuid4().hex if track_execution_attempt else None
+    steps = [
+        _with_logical_run(step, context["dag_run"], context["logical_date"], execution_id)
+        for step in steps
+    ]
+    steps = [
+        _with_identity_authority(step, identity_link_manifest, identity_link_sha256)
+        if step["Name"] == "spark-hourly" else step
+        for step in steps
+    ]
     if reconcile_inventory:
         from inventory_frontier import promote_published_frontier_task
 
         log.info("Inventory frontier preflight: %s", promote_published_frontier_task())
-    return submit_when_idle(boto3.client("emr"), cluster_id, steps)
+    step_ids = submit_when_idle(boto3.client("emr"), cluster_id, steps)
+    if execution_id is not None:
+        context["ti"].xcom_push(key=SPARK_EXECUTION_XCOM, value=execution_id)
+    return step_ids
 
 
 def held_inventory_message(wait_state: str | None, run_id: str) -> tuple[str, str]:

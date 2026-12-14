@@ -7,7 +7,7 @@ marketing teams the data each of them needs, at the speed each of them needs
 it, from three sources: store POS sales, inventory scanner events, and website
 / app clickstream.
 
-**Stack:** Kafka · Flink · Spark GraphFrames · Iceberg · dbt · Redshift ·
+**Stack:** Kafka · Flink · Spark · Iceberg · dbt · Redshift ·
 Airflow · Great Expectations · Terraform · Streamlit
 
 ## The problem it solves
@@ -39,7 +39,7 @@ flowchart LR
   FLINK --> BRONZE["Iceberg Bronze<br/>raw, replayable"]
   FLINK --> SILVER["Iceberg Silver<br/>clean events"]
   FLINK -. bad events .-> DLQ["Dead-letter queues"]
-  BRONZE --> SPARK["Spark GraphFrames<br/>identity resolution"]
+  BRONZE --> SPARK["Spark<br/>identity resolution"]
   SPARK --> SILVER
   SILVER --> DBT["dbt<br/>Write-Audit-Publish"]
   BRONZE --> DBT
@@ -59,20 +59,26 @@ flowchart LR
 2. **Land and clean.** Flink stores every event in the Iceberg lake (Bronze),
    rejects malformed events to dead-letter queues, and aggregates inventory
    into hourly windows (Silver).
-3. **Resolve identity.** Spark merges an online account with a loyalty card
-   only when the account verified that card. Shared devices never merge
-   customers; their sign-ins are kept as device-session associations. dbt
-   builds one session per session instance and attributes it to a customer
-   only when exactly one account signed in; other sessions stay anonymous.
-   Consent comes from explicit statements. The hourly Customer 360 run maps the
-   latest published daily loyalty financial activity to the current identity
-   graph before scoring RFM.
+3. **Resolve identity.** Spark applies active verified account-to-loyalty
+   relationships; a revoked link can split a component. A BIGINT registry
+   keeps distinct anchors from sharing a key and retains dormant keys for
+   splits. The local simulator explicitly enables demo links; production
+   needs a separately trusted evidence issuer. Devices never merge customers.
+   dbt scopes sessions to the client and instance and attributes them only
+   when one account signed in. Marketing eligibility requires an explicit
+   grant from every linked account. Daily loyalty finance maps to the
+   current graph independently of whether a customer qualifies for RFM.
 4. **Model and publish.** dbt builds Kimball star-schema marts into a staging
    copy, runs data-quality checks, and only then swaps them live
    (Write-Audit-Publish), so dashboards never see a half-built table.
 5. **Serve.** Streamlit and BI tools read the published marts. Customer 360
    carries separate pre-refund sales, recognized refunds and refund-adjusted
-   historical spend with the daily finance release and coverage date.
+   historical spend with the daily finance release and coverage date. The
+   marketing serving lease expires if the published profile stops refreshing.
+
+See the [identity lifecycle and key migration](./docs/decisions/ADR-010-amendment-customer-identity-lifecycle.md),
+[consent policy](./docs/data-model/customer-consent.md), and
+[historical replay runbook](./docs/runbooks/bronze-replay.md).
 
 Airflow schedules the batch, identity, modelling and quality steps and manages
 the Flink jobs; Terraform defines all the AWS infrastructure.
@@ -88,7 +94,7 @@ offline or partial checks, not a newer full run:
 |---|---|
 | Streaming ingestion | 40,990 clickstream + 9,001 inventory events landed in Iceberg, 0 lost, 0 dead-lettered |
 | Finance batch | 1,453 POS line items → 1,453 `fact_sales` rows (exact 1:1) |
-| Identity resolution | 19,633 identifiers resolved to customers by Spark GraphFrames |
+| Identity resolution | 19,633 identifiers resolved by the then-current Spark GraphFrames job |
 | Modelling | 18/18 dbt models built through Write-Audit-Publish; dbt tests gate every publish |
 | Data quality | Current unit, dbt and Great Expectations results are in the [CI runs](https://github.com/jerry98s/global_retail_analytics/actions) for each commit |
 | Customer 360 | 3,431 consent-gated customer × session rows (the serving view has since been rolled up to one row per customer) |
@@ -115,7 +121,7 @@ simulators. Details in the [evidence ledger](./docs/evidence/README.md).
 |---|---|---|
 | Iceberg for the lake | Open format, snapshots for replay and time travel | [ADR-001](./docs/decisions/ADR-001-table-format.md) |
 | Stream inventory, batch finance | Ops needs fresh stock; finance needs reconciled totals | [ADR-002](./docs/decisions/ADR-002-batch-vs-stream.md), [ADR-012](./docs/decisions/ADR-012-inventory-lambda.md) |
-| Flink for streaming, Spark for the identity graph | Flink for stateful event-time processing; Spark GraphFrames for connected components | [ADR-006](./docs/decisions/ADR-006-flink-vs-spark.md), [ADR-010](./docs/decisions/ADR-010-spark-graphframes-identity.md) |
+| Flink for streaming, Spark for the identity graph | Flink for stateful event-time processing; Spark for connected components | [ADR-006](./docs/decisions/ADR-006-flink-vs-spark.md), [ADR-010](./docs/decisions/ADR-010-spark-graphframes-identity.md) |
 | POS loyalty extract | The hourly identity job reads a committed manifest of distinct loyalty ids. The daily POS step replaces that manifest only after every requested date is written | [ADR-010 amendment](./docs/decisions/ADR-010-amendment-pos-loyalty-extract.md) |
 | Redshift Serverless for Gold | Pay-per-use warehouse with Spectrum over the lake | [ADR-005](./docs/decisions/ADR-005-warehouse-redshift.md) |
 | Write-Audit-Publish | Consumers only ever see audited data | [ADR-009](./docs/decisions/ADR-009-write-audit-publish.md) |
@@ -268,7 +274,7 @@ in this checkout.
 |---|---|
 | `ingestion/` | Event contracts (JSON Schema), Kafka producers, POS batch generator |
 | `streaming/` | Flink jobs and their config |
-| `spark/` | GraphFrames identity-resolution job |
+| `spark/` | Spark identity-resolution job |
 | `transformation/` | dbt project (staging → intermediate → marts). Redshift DDL is on `main` |
 | `orchestration/` | Airflow DAGs |
 | `quality/` | Great Expectations Silver event contract checks |

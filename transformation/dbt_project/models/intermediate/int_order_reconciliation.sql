@@ -9,15 +9,18 @@
   order is 'unconfirmed'. The status becomes a match on order_id once POS
   carries it (a POS contract change).
 
-  Retries of one checkout share an order_id and collapse to one row.
+  Retries share an order_id. Keep the first observation by event time, with
+  canonical event_id as the tie-breaker, and take all fields from that event.
+  An out-of-range observed cart value is NULL here; the raw event is retained.
 */
 
 with checkouts as (
     select
         {{ json_path_text('properties', 'order_id') }} as order_id,
         {{ session_key() }} as session_id,
+        event_id,
         event_time,
-        cast({{ json_path_text('properties', 'cart_value') }} as decimal(14, 2)) as cart_value
+        try_cast({{ json_path_text('properties', 'cart_value') }} as decimal(14, 2)) as cart_value
     from {{ ref('stg_clickstream_events') }}
     where event_type = 'checkout'
 ),
@@ -25,12 +28,15 @@ with checkouts as (
 orders as (
     select
         order_id,
-        max(session_id) as session_id,
-        min(event_time) as checkout_at,
-        max(cart_value) as cart_value
+        session_id,
+        event_time as checkout_at,
+        cart_value,
+        row_number() over (
+            partition by order_id
+            order by event_time, event_id
+        ) as observation_rank
     from checkouts
     where order_id is not null
-    group by order_id
 )
 
 select
@@ -44,3 +50,4 @@ select
 from orders o
 left join {{ ref('int_session_reconstruction') }} s
   on s.session_id = o.session_id
+where o.observation_rank = 1

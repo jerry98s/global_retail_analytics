@@ -30,7 +30,8 @@ BENCHMARK_MOUNT = PurePosixPath("/tmp/benchmark")
 SOURCE_MOUNT = PurePosixPath("/tmp/iceberg")
 SPARK_PY_FILES = (
     "graph_logic.py,canonical_events.py,consumer_exports.py,event_contract.py,"
-    "kafka_frontier.py,pos_loyalty.py,execution_manifest.py,replay_inputs.py,snapshot_lineage.py"
+    "kafka_frontier.py,pos_loyalty.py,execution_manifest.py,replay_inputs.py,snapshot_lineage.py,"
+    "customer_keys.py,identity_link_events.py"
 )
 
 _MEM = re.compile(r"^([0-9]+(?:\.[0-9]+)?)([A-Za-z]+)")
@@ -157,7 +158,7 @@ def parse_stages(log_text: str) -> dict[str, dict]:
     return stages
 
 
-def _output_counts(exports: Path, container_exports: PurePosixPath) -> dict[str, int]:
+def _output_counts(exports: Path, container_exports: PurePosixPath) -> dict:
     import duckdb
 
     resolution = [str(path) for path in _manifest_files(exports, container_exports, "identity_resolution")]
@@ -169,9 +170,15 @@ def _output_counts(exports: Path, container_exports: PurePosixPath) -> dict[str,
             [resolution],
         ).fetchone()
         edge_rows = con.execute("select count(*) from read_parquet(?)", [edges]).fetchone()[0]
+        component_sizes = dict(con.execute("""
+            select members, count(*) from (
+                select count(*) as members from read_parquet(?) group by component_rep_node
+            ) group by members order by members
+        """, [resolution]).fetchall())
     finally:
         con.close()
-    return {"resolution_rows": int(rows), "edge_rows": int(edge_rows), "components": int(components)}
+    return {"resolution_rows": int(rows), "edge_rows": int(edge_rows), "components": int(components),
+            "component_size_distribution": component_sizes}
 
 
 def _scale_dir(root: Path, copies: int) -> Path:
@@ -184,7 +191,7 @@ def _identity_command(warehouse: PurePosixPath, driver_memory: str, execution_id
         f"--py-files {SPARK_PY_FILES} identity_resolution_job.py --local "
         f"--mode all --run-mode full_rebuild --execution-id {shlex.quote(execution_id)} "
         f"--bronze-warehouse file://{warehouse} --silver-warehouse file://{warehouse} "
-        f"--pos-loyalty-path {warehouse}/pos"
+        f"--pos-loyalty-path {warehouse}/pos --simulated-login-links"
     )
 
 
@@ -279,7 +286,11 @@ def run_scale(copies: int, source: Path, benchmark: Path, driver_memory: str, pr
         "inventory_input_bytes": stages["inventory_promote"].get("input_bytes"),
         "clickstream_input_rows": stages["clickstream_promote"].get("input_rows"),
         "clickstream_input_bytes": stages["clickstream_promote"].get("input_bytes"),
+        "clickstream_canonical_rows": stages["clickstream_promote"].get("canonical_rows"),
+        "clickstream_duplicate_rows": stages["clickstream_promote"].get("duplicate_rows"),
+        "clickstream_invalid_rows": stages["clickstream_promote"].get("invalid_rows"),
         "identity_input_bytes": stages["identity"].get("input_bytes"),
+        "identity_connectivity_seconds": stages.get("identity_connectivity", {}).get("seconds"),
         **prepared,
         **_output_counts(dest.joinpath(*export_subdir.parts), warehouse / export_subdir),
     }

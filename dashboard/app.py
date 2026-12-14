@@ -161,7 +161,7 @@ def render_gold() -> None:
 
 def _render_customer_360() -> None:
     st.subheader("Session analytics")
-    st.caption("Anonymous sessions stay in the conversion denominator.")
+    st.caption("Anonymous sessions stay in the denominator. Stage counts show observations, not a sequential funnel.")
     attribution, err = _safe_query(data.SESSION_ATTRIBUTION)
     if err:
         _missing("summary.consent_identity_daily", err)
@@ -171,11 +171,10 @@ def _render_customer_360() -> None:
         sessions = int(attribution["session_count"].sum())
         converted = int(attribution["converted_sessions"].sum())
         rate = converted / sessions if sessions else 0
-        abandonment = 1 - rate
         c1, c2, c3 = st.columns(3)
         c1.metric("Sessions", f"{sessions:,}")
         c2.metric("Conversion rate", f"{rate:.1%}")
-        c3.metric("Funnel abandonment", f"{abandonment:.1%}")
+        c3.metric("Unconverted sessions", f"{sessions - converted:,}")
         stages = pd.DataFrame(
             {
                 "sessions": [
@@ -197,7 +196,7 @@ def _render_customer_360() -> None:
         st.bar_chart(funnel.set_index("platform_day__platform")["conversion_rate"])
 
     st.subheader("Customer segments")
-    st.caption("Verified profiles only. Loyal, champion and at-risk segments bought at least three times.")
+    st.caption("Resolved profiles. Repeat-purchase segments use relative RFM scoring.")
     segments, err = _safe_query(data.CUSTOMER_SEGMENTS)
     if err:
         _missing("summary.customer_segments", err)
@@ -206,7 +205,7 @@ def _render_customer_360() -> None:
     else:
         repeat = segments[segments["rfm_segment"].isin(["champions", "loyal", "at_risk"])]
         c1, c2, c3 = st.columns(3)
-        c1.metric("Verified profiles", f"{int(segments['customer_count'].sum()):,}")
+        c1.metric("Resolved profiles", f"{int(segments['customer_count'].sum()):,}")
         c2.metric("Repeat purchasers", f"{int(repeat['customer_count'].sum()):,}")
         c3.metric("Customer sales before refunds", f"${segments['lifetime_value'].sum():,.0f}")
         st.bar_chart(segments.set_index("rfm_segment")["customer_count"])
@@ -216,7 +215,7 @@ def _render_customer_360() -> None:
         eligible = int(segments["marketing_eligible_count"].sum())
         excluded = int(segments["excluded_count"].sum())
         c1, c2 = st.columns(2)
-        c1.metric("Marketing-eligible", f"{eligible:,}")
+        c1.metric("Marketing grant at publication", f"{eligible:,}")
         c2.metric("Excluded", f"{excluded:,}")
     if not attribution.empty:
         ambiguous = attribution.loc[attribution["attribution_status"] == "ambiguous", "session_count"]

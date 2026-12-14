@@ -3,7 +3,7 @@ version: 2
 models:
   # int_identity_edges / int_identity_components were retired in ADR-010 —
   # edge construction and connected components now run in the Spark
-  # GraphFrames job (spark/identity_resolution/), covered by
+  # Spark identity job (spark/identity_resolution/), covered by
   # tests/unit/test_spark_identity_resolution.py.
   - name: int_identity_shared_devices
     columns:
@@ -55,9 +55,9 @@ models:
 
   - name: int_session_reconstruction
     description: >
-      One row per session: the producer's session_instance_id (v1.3+), or one
-      legacy session per (client_id, producer session_id) for older events.
-      customer_key only when exactly one account signed in during the instance.
+      One row per (client_id, session_instance_id) for v1.3+, or per
+      (client_id, producer session_id) for older events. customer_key only when
+      exactly one account signed in for that client and instance.
     columns:
       - name: session_id
         tests:
@@ -109,8 +109,9 @@ models:
 
   - name: int_order_reconciliation
     description: >
-      Online checkout observations, one row per order_id. Every order is
-      unconfirmed until POS carries order_id.
+      Online checkout observations, one row per order_id from its earliest
+      checkout event (ties break by event_id). Every order is unconfirmed until
+      POS carries order_id.
     columns:
       - name: order_id
         tests: [not_null_unique]
@@ -121,7 +122,7 @@ models:
           - not_null
           - accepted_values:
               arguments:
-                values: ['confirmed', 'unconfirmed']
+                values: ['unconfirmed']
 
   - name: int_rfm_scoring
     description: >

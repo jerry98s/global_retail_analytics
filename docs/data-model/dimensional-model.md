@@ -28,10 +28,10 @@ This project uses a three-source Kimball model with shared conformed dimensions.
   table. `product_key` follows ADR-016 and uses the unknown key `-1` until
   a catalog version can be assigned. The stored natural `product_id` carries
   the balance across versions. See the [inventory contracts](./inventory.md).
-- `fact_customer_session`: one row per `session_id` (the producer's
-  `session_instance_id`; one legacy session per client and producer session
-  for pre-1.3 events). `customer_key` is NULL unless exactly one account
-  signed in during the session.
+- `fact_customer_session`: one row per `session_id`, keyed by client and
+  producer-issued `session_instance_id` (or by client and producer `session_id`
+  for legacy events). `customer_key` is NULL unless exactly one account
+  signed in during the instance; legacy sessions stay anonymous.
 
 ## Dimensions
 

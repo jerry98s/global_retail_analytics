@@ -1,6 +1,6 @@
 """
 Hourly Customer 360 refresh DAG.
-Runs Spark GraphFrames identity resolution (EMR) → WAP clone live→pending →
+Runs Spark identity resolution (EMR) → WAP clone live→pending →
 clickstream/POS staging → C360 intermediate → marketing marts (pending) →
 audits → WAP publish → C360 view refresh, on an hourly cadence
 (ADR-002 ~75min SLA).
@@ -27,8 +27,9 @@ the Silver event contract hourly via `quality_hourly_ge_checkpoint`.
 Owns marketing Gold: dim_customer, fact_customer_session, identity_graph,
 customer_360_view, serving.customer_360_serving, plus the live clickstream
 staging and identity/session/RFM/consent intermediates
-(`plugins/dbt_selectors.py`). RFM reads the latest committed loyalty financial aggregates from the
-warehouse DAG. Finance facts remain on warehouse_daily_batch_pipeline;
+(`plugins/dbt_selectors.py`). RFM reads one committed loyalty financial release from the warehouse
+DAG; the Marketing candidate records the release it read and the exact Spark attempt.
+Finance facts remain on warehouse_daily_batch_pipeline;
 dim_product SCD2 + int_product_catalog stay on
 catalog_daily_product_scd2_refresh. Also builds
 `summary.sessions_daily_platform`.
@@ -65,6 +66,7 @@ from row_count_reconciliation import (
 from spark_steps import (
     IDLE_POKE_INTERVAL,
     IDLE_TIMEOUT,
+    SPARK_EXECUTION_XCOM,
     spark_step,
     submit_spark_step_task,
     wait_spark_idle_task,
@@ -81,7 +83,10 @@ SELECT_PENDING = (
     select(MARKETING_LIVE_MODELS, MARKETING_MART_SELECT)
     + " --exclude dim_product customer_360_view"
 )
-VARS_PENDING = '{"wap_phase": "pending"}'
+VARS_PENDING = (
+    '{"wap_phase": "pending", "spark_execution_id": "'
+    "{{ ti.xcom_pull(task_ids='spark_identity_resolution', key='" + SPARK_EXECUTION_XCOM + "') }}\"}"
+)
 
 SELECT_SERVING = "customer_360_view customer_360_serving"
 
@@ -144,6 +149,9 @@ with DAG(
         op_kwargs       = {
             "cluster_id": "{{ var.value.emr_cluster_id }}",
             "steps":      [spark_step("hourly")],
+            "track_execution_attempt": True,
+            "identity_link_manifest": "{{ var.value.get('identity_link_manifest_uri', '') }}",
+            "identity_link_sha256": "{{ var.value.get('identity_link_manifest_sha256', '') }}",
         },
         pool            = SPARK_POOL,
     )

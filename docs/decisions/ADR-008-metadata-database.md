@@ -63,6 +63,13 @@ keep queries lightweight.
   publish, and `silver.inventory_hourly` stays the hourly Flink check. These
   rows are observations from a fail-open collector, not the release record.
 - Summary models read **one** Gold fact each (no fact-to-fact joins).
+- Customer 360 reuses the Spark execution registry. Optional
+  `meta.pipeline_run_input` rows include the relationship manifest
+  (`PINNED_LINK_MANIFEST` or `LOCAL_SIMULATOR`) and starting key registry
+  (`APPEND_ONLY_GENERATION`), alongside Bronze and POS versions.
+  The Marketing WAP receipt binds the Spark attempt and consumed Finance
+  release. Join the receipt to execution evidence by `spark_execution_id`;
+  a fail-open metadata write is not required for publication or replay.
 
 ## Alternatives considered
 

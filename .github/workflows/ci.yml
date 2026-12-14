@@ -31,7 +31,7 @@ jobs:
           python -m compileall -q ingestion streaming scripts quality orchestration spark
 
   spark-identity:
-    name: Spark GraphFrames identity parity
+    name: Spark identity resolution parity
     runs-on: ubuntu-latest
     env:
       PYTHONPATH: ${{ github.workspace }}
@@ -48,13 +48,11 @@ jobs:
           java-version: "11"
 
       - name: install Spark
-        # GraphFrames imports pyspark.ml, which needs numpy (pyspark 3.4 predates numpy 2).
-        run: pip install "pyspark==3.4.1" "numpy<2"
+        run: pip install "pyspark==3.4.1"
 
-      - name: execute DataFrame + GraphFrames parity smoke test
+      - name: verify Spark identity results against the reference
         run: >
           spark-submit --master local[2]
-          --packages graphframes:graphframes:0.8.3-spark3.4-s_2.12
           tests/integration/verify_spark_identity.py
 
       - name: replay raw Bronze and reconcile canonical Silver
@@ -68,6 +66,12 @@ jobs:
           spark-submit --master local[2]
           --packages org.apache.iceberg:iceberg-spark-runtime-3.4_2.12:1.4.3
           tests/integration/verify_historical_attempt.py
+
+      - name: verify grouped Customer 360 release and pinned replay
+        run: >
+          spark-submit --master local[2]
+          --packages org.apache.iceberg:iceberg-spark-runtime-3.4_2.12:1.4.3
+          tests/integration/verify_customer_spark_release.py
 
   unit-tests:
     name: pytest unit (offline)
@@ -255,7 +259,10 @@ jobs:
 
       - name: customer finance release and identity merge through WAP
         working-directory: ${{ github.workspace }}
-        run: pytest tests/integration/verify_customer_finance_publication.py -v -m integration_duckdb
+        run: >
+          pytest tests/integration/verify_customer_finance_publication.py
+          tests/integration/verify_customer_360_lifecycle.py
+          tests/integration/test_dbt_customer_session_restatement.py -v -m integration_duckdb
 
   shell:
     name: shellcheck

@@ -19,7 +19,9 @@ pytestmark = pytest.mark.unit
 
 _REPO = Path(__file__).resolve().parents[2]
 _COMPOSE = _REPO / "infra/docker/compose/docker-compose.yml"
-_SPARK_MODULES = {"execution_manifest.py", "replay_inputs.py", "snapshot_lineage.py"}
+_SPARK_MODULES = {
+    "execution_manifest.py", "replay_inputs.py", "snapshot_lineage.py", "customer_keys.py", "identity_link_events.py",
+}
 
 
 def _bash() -> str:
@@ -82,6 +84,7 @@ def test_compose_historical_arguments_preserve_literal_values_and_omit_live_opti
     assert not any(arg.startswith((
         "--inventory-snapshot-ref", "--clickstream-snapshot-id",
         "--packages", "--kafka-bootstrap-servers", "--acknowledge-kafka-loss", "--checkpoint-dir",
+        "--identity-link-manifest", "--identity-link-sha256", "--simulated-login-links",
     )) for arg in args)
 
 
@@ -90,7 +93,8 @@ def test_compose_scheduled_keeps_kafka_and_leaves_attempt_id_to_spark() -> None:
     assert args[args.index("--run-mode") + 1] == "scheduled"
     assert "--kafka-bootstrap-servers=kafka:29092" in args
     assert "--acknowledge-kafka-loss=1,2" in args
-    assert "--checkpoint-dir=/tmp/graphframes-checkpoints" in args
+    assert "--checkpoint-dir=/tmp/spark-identity-checkpoints" in args
+    assert "--simulated-login-links" in args
     assert not any(arg.startswith("--execution-id") for arg in args)
 
 
@@ -109,8 +113,11 @@ def test_airflow_submits_scheduled_identity_with_safe_logical_run_context(monkey
     step = spark_steps.spark_step("hourly")
     dag_run = SimpleNamespace(dag_id="hourly", run_id="""manual::unquoted run '" $HOME ; *""")
     logical_date = datetime(2026, 12, 6, 8, tzinfo=timezone.utc)
+    authority_path = "s3://test-bucket/authority/release.json"
+    pin = "f" * 64
     result = spark_steps.submit_spark_step_task(
         "j-test", [step], dag_run=dag_run, logical_date=logical_date,
+        identity_link_manifest=authority_path, identity_link_sha256=pin,
     )
 
     assert result == ["s-test"]
@@ -118,7 +125,10 @@ def test_airflow_submits_scheduled_identity_with_safe_logical_run_context(monkey
     original = step["HadoopJarStep"]["Args"][-1]
     command = submissions[0][0]["HadoopJarStep"]["Args"][-1]
     logical_id = uuid5(NAMESPACE_URL, f"{dag_run.dag_id}:{dag_run.run_id}")
-    assert command == f"{original.rstrip()} --logical-run-id {logical_id} --logical-date 2026-12-06"
+    assert command == (
+        f"{original.rstrip()} --logical-run-id {logical_id} --logical-date 2026-12-06"
+        f" --identity-link-manifest {authority_path} --identity-link-sha256 {pin}"
+    )
     assert "--run-mode scheduled" in command
     assert _SPARK_MODULES <= set(spark_steps.PY_FILES.split(","))
     assert dag_run.run_id not in command

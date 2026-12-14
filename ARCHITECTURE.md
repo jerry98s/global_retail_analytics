@@ -84,7 +84,7 @@ flowchart LR
 
     C360["marketing_hourly_customer_360_pipeline<br/>hourly :00 UTC"]
 
-    SPK["identity_resolution_job<br/>Spark GraphFrames on EMR (ADR-010)"]
+    SPK["identity_resolution_job<br/>Spark on EMR (ADR-010)"]
 
   end
 
@@ -229,16 +229,19 @@ committed Flink observations at or after the live cutoff. Finance publishes
 the fact and cutoff together. The next Spark run reconciles its starting
 frontier against that live control row. See [ADR-012](docs/decisions/ADR-012-inventory-lambda.md)
 and the [inventory contracts](docs/data-model/inventory.md).
-The Spark GraphFrames job (ADR-010) writes `silver.identity_resolution`,
+The Spark job (ADR-010) writes `silver.identity_resolution`,
 `silver.identity_edges`, `silver.loyalty_link_claims` and
-`silver.device_session_associations` hourly from canonical clickstream and the
-committed POS loyalty-ID extract. The immutable extract lists each business
-date and its files with integrity metadata.
-Only verified account-to-loyalty logins merge customers; devices never do
-(ADR-003).
+`silver.device_session_associations` hourly from canonical clickstream, the
+committed POS loyalty-ID extract and pinned relationship evidence.
+`silver.identity_link_events` keeps accepted authority events, including
+revoke and correction. The graph recomputes active relationships as of the
+run's recorded clock; devices are never edges. The append-only key registry
+keeps component anchors unique across retries, merges and splits.
 
-Spark builds canonical `silver.clickstream_events` and quarantine from the
-pinned raw clickstream snapshot. dbt consumes canonical Silver exports.
+Spark builds canonical `silver.clickstream_events`, duplicates and quarantine
+from the pinned raw snapshot. The local bridge pins one grouped release before
+loading any Customer 360 dataset. Spectrum compatibility manifests are per
+table; cloud isolation still needs runtime verification.
 
 
 
@@ -254,6 +257,9 @@ loyalty-level daily aggregates and `control.pos_financial_publication`.
 The hourly Marketing transform reads the committed finance release and remaps
 its loyalty IDs through the current identity graph. The finance coverage date
 and publication time travel with those measures through Customer 360.
+Marketing publication binds the consumed Spark and Finance IDs. POS customer
+keys are aligned to the published Marketing graph within WAP; Finance remains
+the only publisher of recognized amounts and loyalty aggregates.
 See [ADR-018](docs/decisions/ADR-018-loyalty-finance-publication.md).
 `marketing.dim_product` is catalog-owned; warehouse facts join the live table
 as of each row's business date ([ADR-016](docs/decisions/ADR-016-scd2-as-of-product-joins.md)).
@@ -303,7 +309,7 @@ pipeline runs, freshness, and DQ history — same workgroup, not Glue. See ADR-0
 
 | Stream processing | Apache Flink on EMR | Stateful ops, exactly-once, watermarks |
 
-| Graph processing | Spark GraphFrames on EMR | True connected components for identity (ADR-010) |
+| Graph processing | Spark on EMR | True connected components for identity (ADR-010) |
 
 | Table format | Apache Iceberg | Engine-agnostic, schema evolution, multi-consumer |
 

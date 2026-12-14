@@ -13,6 +13,16 @@ Refund R32 of T100, Nov 23 -23.00 -> Finance refund day for L1001
 
 ## Dataset contracts
 
+`control.customer_360_publication` is a one-row **Marketing** control. Its
+`consumed_finance_release_id` identifies the Finance control row read by
+`int_customer_financial_activity`, not necessarily the latest Finance
+release when the Marketing receipt commits. `spark_execution_id` identifies
+the grouped Silver release that supplied its graph and sessions.
+`dim_customer` measures come from mapped activity, not from `int_rfm_scoring`.
+An available release with no mapped activity gives zero; an unavailable
+release gives NULL. Unmapped and anonymous amounts stay in reconciliation
+buckets, and RFM still requires purchases and scores pre-refund sales.
+
 | Dataset | Grain and key | Owner and cadence | Source and consumers |
 |---|---|---|---|
 | `bronze/pos_loyalty_ids` | One normalized, nonblank `loyalty_id` per business date. Unique key `(date, loyalty_id)` across the files listed by one committed manifest | Daily POS ingestion, also on operator restatement | Delivered POS sales → Spark identity resolution. A delivered empty day appears with an empty Parquet file, so it is distinguishable from missing input |
@@ -62,6 +72,9 @@ mapping. It keeps finance provenance with the financial result, so an hourly
 profile refresh does not imply hourly POS freshness.
 
 ## Sample records and corrections
+
+For a timeline that follows the identity map, Finance release, and served
+profile together, see the [Customer 360 walkthrough with Alice](identity-resolution.md#alices-loyalty-links-late-finance-release-and-historical-sale-rekey).
 
 These are illustrative values. For the first release, `T100` contains two units
 and total net sales of 46.00. A separate line for 12.00 was voided and contributes
@@ -124,3 +137,12 @@ and `last_purchase_date`, with `finance_release_id`,
 `total_lifetime_value` remains the existing pre-refund historical measure for
 compatibility. Purchase recency, frequency, RFM monetary scoring and loyalty
 tier thresholds keep their established meanings.
+
+Financial attributes come from `int_customer_financial_activity`, not from
+RFM. With complete Finance history, a recognized loyalty refund refers to a
+non-voided original sale, and the same original loyalty ID also contributes
+that sale to lifetime purchase frequency. The refund-only dbt fixture tests
+the profile model's behavior with incomplete purchase history; it is not an
+example of a valid full-history Finance release. An unavailable Finance
+release leaves profile financial measures NULL; a committed release with no
+mapped activity for the profile yields zero amounts and no last purchase date.

@@ -15,7 +15,7 @@ the Spectrum tables on ``main``, and materializes them into
   silver.inventory_partition_coverage (Kafka frontier versus Bronze, one
                                row per expected partition)
   silver.inventory_cutoff     (one row: the daily closed hour)
-  silver.identity_resolution  (Spark GraphFrames, ADR-010/011 — required in
+  silver.identity_resolution  (Spark, ADR-010/011 — required in
                                fidelity mode)
   silver.identity_edges       (same Spark run; verified loyalty links that merged)
   silver.loyalty_link_claims  (same Spark run; every login naming a loyalty card)
@@ -146,7 +146,9 @@ def _manifest_entries(iceberg_dir: Path, name: str, entries: list[dict],
     return files
 
 
-def _pin_consumer_exports(iceberg_dir: Path) -> dict[str, list[Path]]:
+def _pin_consumer_exports(
+    iceberg_dir: Path, release_ids: dict[str, str] | None = None,
+) -> dict[str, list[Path]]:
     """Resolve each independently owned Silver release exactly once."""
     pinned = {}
     for stream in ("inventory", "clickstream"):
@@ -157,7 +159,11 @@ def _pin_consumer_exports(iceberg_dir: Path) -> dict[str, list[Path]]:
             execution_id, exports = release["execution_id"], release["exports"]
             if not isinstance(execution_id, str) or not execution_id or names - exports.keys():
                 raise ValueError(f"Incomplete Silver release: {pointer}")
+            if stream == "clickstream":
+                names.update({"identity_link_events"} & exports.keys())
             pinned.update({name: _manifest_entries(iceberg_dir, name, exports[name], execution_id) for name in names})
+            if release_ids is not None:
+                release_ids[stream] = execution_id
         else:
             for name in names:
                 files = _manifest_files(iceberg_dir, name)
@@ -366,7 +372,8 @@ def load_all(
     else:
         sales = _glob_parquet(iceberg_dir, _POS_GLOB)
         returns = _glob_parquet(iceberg_dir, _POS_RETURNS_GLOB)
-    pinned_exports = _pin_consumer_exports(iceberg_dir)
+    release_ids: dict[str, str] = {}
+    pinned_exports = _pin_consumer_exports(iceberg_dir, release_ids)
     duckdb = _require_duckdb()
     duckdb_path.parent.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect(str(duckdb_path))
@@ -380,6 +387,18 @@ def load_all(
             counts[f"{schema}.{name}"] = _load_table(
                 con, schema, name, pinned_exports[name], required=require_streams
             )
+        if "identity_link_events" in pinned_exports:
+            counts["silver.identity_link_events"] = _load_table(
+                con, "silver", "identity_link_events", pinned_exports["identity_link_events"], required=True,
+            )
+        if clickstream_release := release_ids.get("clickstream"):
+            con.execute(
+                "create or replace table silver.customer_identity_release as "
+                "select cast(? as varchar) as execution_id",
+                [clickstream_release],
+            )
+        else:
+            con.execute("drop table if exists silver.customer_identity_release")
         counts["bronze.pos_transactions"] = _load_table(
             con,
             "bronze",

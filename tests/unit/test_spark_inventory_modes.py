@@ -36,7 +36,8 @@ def test_job_modes_match_the_topic_contract() -> None:
     assert f"default={PARTITIONS_BY_TOPIC[TOPIC_INVENTORY]}" in src
     assert "--kafka-bootstrap-servers is required when inventory coverage is written" in src
     # Inventory mode returns before the identity graph. Customer 360 is hourly only.
-    assert src.index("if run_identity:") < src.index("resolution = assign_resolution(")
+    run = src.split("def _run(", 1)[1].split("def main(", 1)[0]
+    assert run.index("if run_identity:\n        started") < run.index("resolution, assignments, members = _resolve_with_registry(")
     assert "return ('clickstream',)" in src
     assert "return ('inventory',)" in src
     assert "'--kafka-security-protocol', default='PLAINTEXT'" in src

@@ -1,5 +1,15 @@
 # ADR-018: Publish daily loyalty finance for Customer 360
 
+Customer 360 now records the consumed Finance release with its Spark attempt
+in `control.customer_360_publication`, committed with Marketing Gold. A
+Finance refresh after that candidate read does not change its receipt.
+`dim_customer` reads monetary attributes directly from mapped financial
+activity, independently of RFM eligibility. No Finance grain, amount, or
+scoring threshold changed. The warehouse lock serializes changes to the
+derived POS customer key with the live identity graph; it does not republish
+Finance daily aggregates during Marketing. A receipt is not a historical
+copy of the financial data.
+
 **Status:** Accepted
 **Date:** 2026-12-06
 **Related:** [ADR-009](ADR-009-write-audit-publish.md), [ADR-010 amendment](ADR-010-amendment-pos-loyalty-extract.md), [ADR-015](ADR-015-pos-voids-and-returns.md), [ADR-016](ADR-016-scd2-as-of-product-joins.md)

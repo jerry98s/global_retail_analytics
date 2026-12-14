@@ -10,6 +10,9 @@ does not read them.
 from __future__ import annotations
 
 import json
+import re
+from hashlib import sha256
+from uuid import NAMESPACE_URL, uuid5
 
 # Added to kafka_partition for replica N. Larger than any local partition
 # count, so each replica keeps the source offset sequence on its own partition
@@ -24,6 +27,8 @@ CLICKSTREAM_IDS = (
     "customer_id",
 )
 INVENTORY_IDS = ("event_id",)
+_INVENTORY_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+_ORDER_ID = re.compile(r"ORDER-[A-Z0-9]{12}")
 
 
 def tag_identifier(value: object, replica: int) -> object:
@@ -57,11 +62,22 @@ def remap_event(payload: bytes | bytearray | str | None, replica: int, stream: s
     fields = CLICKSTREAM_IDS if stream == "clickstream" else INVENTORY_IDS
     for field in fields:
         if field in event:
-            event[field] = tag_identifier(event[field], replica)
+            value = event[field]
+            if stream == "inventory" and isinstance(value, str) and _INVENTORY_UUID.fullmatch(value):
+                event[field] = str(uuid5(NAMESPACE_URL, f"inventory-benchmark:{replica}:{value}"))
+            else:
+                # Invalid inventory IDs stay invalid so scale does not turn
+                # bad input into canonical events.
+                event[field] = tag_identifier(value, replica)
     if stream == "clickstream":
         properties = event.get("properties")
-        if isinstance(properties, dict) and "loyalty_id" in properties:
-            properties["loyalty_id"] = tag_identifier(properties["loyalty_id"], replica)
+        if isinstance(properties, dict):
+            if "loyalty_id" in properties:
+                properties["loyalty_id"] = tag_identifier(properties["loyalty_id"], replica)
+            order = properties.get("order_id")
+            if isinstance(order, str) and _ORDER_ID.fullmatch(order):
+                digest = sha256(f"clickstream-benchmark:{replica}:{order}".encode()).hexdigest()
+                properties["order_id"] = "ORDER-" + digest[:12].upper()
     return json.dumps(event, separators=(",", ":")).encode("utf-8")
 
 

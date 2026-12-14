@@ -45,7 +45,7 @@ CATALOG_LIVE_MODELS: tuple[str, ...] = (
 # Marketing-owned marts. summary models here are built from one marketing Gold
 # table each; dim_product stays with the catalog DAG.
 MARKETING_MART_SELECT = (
-    "marts.marketing sessions_daily_platform consent_identity_daily customer_segments"
+    "marts.marketing sessions_daily_platform consent_identity_daily customer_segments customer_360_publication"
 )
 
 

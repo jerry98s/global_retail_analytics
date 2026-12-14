@@ -11,6 +11,7 @@ from scripts.local.benchmark_identity import (
     parse_mem_usage,
     parse_stages,
 )
+from spark.identity_resolution.event_contract import INVENTORY_ID_PATTERNS
 from spark.identity_resolution.scale_ids import (
     remap_clickstream,
     remap_event,
@@ -63,6 +64,22 @@ def test_replicas_do_not_share_ids() -> None:
     first = json.loads(remap_event(payload, 0, "clickstream"))
     second = json.loads(remap_event(payload, 1, "clickstream"))
     assert first["customer_id"] != second["customer_id"]
+
+
+def test_valid_inventory_id_stays_valid_and_duplicate_deliveries_still_match() -> None:
+    payload = json.dumps({"event_id": "11223344-1234-5678-90ab-abcdef123456"})
+    first = json.loads(remap_event(payload, 0, "inventory"))["event_id"]
+    assert INVENTORY_ID_PATTERNS["event_id"].fullmatch(first)
+    assert first == json.loads(remap_event(payload, 0, "inventory"))["event_id"]
+    assert first != json.loads(remap_event(payload, 1, "inventory"))["event_id"]
+
+
+def test_observed_orders_stay_valid_and_are_disjoint_across_replicas() -> None:
+    payload = json.dumps({"properties": {"order_id": "ORDER-ABCDEF123456"}})
+    ids = {json.loads(remap_event(payload, replica, "clickstream"))["properties"]["order_id"]
+           for replica in range(10)}
+    assert len(ids) == 10
+    assert all(value.startswith("ORDER-") and len(value) == 18 and value[6:].isalnum() for value in ids)
 
 
 def test_memory_usage_parses_docker_stats() -> None:

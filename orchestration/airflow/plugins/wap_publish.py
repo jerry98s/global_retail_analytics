@@ -78,6 +78,11 @@ Each Gold table has exactly one owning DAG. ``marketing.dim_product`` belongs to
 the live schema via the ``wap_live_ref`` dbt macro instead of rebuilding it, so
 the two DAGs can never write the same pending table concurrently.
 
+Finance exclusively owns sales rows and amounts. The shared publish
+transaction aligns the live sales customer-key enrichment with the committed
+Marketing graph when loyalty mappings or Finance sales change. That
+alignment does not replace the Finance release or modify its measures.
+
 Reference dims ``finance.dim_date`` / ``finance.dim_store`` are excluded
 entirely: they are stable seed data, not dbt-built marts. ``customer_360_view``
 and ``serving.*`` are views over live Gold, refreshed after publish.
@@ -95,6 +100,8 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
+CUSTOMER_360_CONTROL = ("control", "customer_360_publication")
+
 # (live schema, table) — every entry is cloned from and published to "<schema>_pending".
 WAP_TABLES: list[tuple[str, str]] = [
     ("finance", "fact_sales"),
@@ -108,6 +115,7 @@ WAP_TABLES: list[tuple[str, str]] = [
     ("marketing", "dim_product"),
     ("marketing", "fact_customer_session"),
     ("marketing", "identity_graph"),
+    CUSTOMER_360_CONTROL,
     ("summary", "sales_daily_store"),
     ("summary", "inventory_daily_product_store"),
     ("summary", "inventory_position_daily"),
@@ -139,6 +147,7 @@ MARKETING_TABLES: list[tuple[str, str]] = [
     ("marketing", "dim_customer"),
     ("marketing", "fact_customer_session"),
     ("marketing", "identity_graph"),
+    CUSTOMER_360_CONTROL,
     ("summary", "sessions_daily_platform"),
     ("summary", "consent_identity_daily"),
     ("summary", "customer_segments"),
@@ -166,8 +175,13 @@ _CONTROL_PROVENANCE = {
         "inventory_run_id", "bronze_snapshot_id", "closed_hour_exclusive",
         "coverage_status", "incomplete_partitions",
     ),
+    CUSTOMER_360_CONTROL: ("spark_execution_id", "consumed_finance_release_id"),
 }
 _PROVENANCE_COLUMNS = tuple(column for columns in _CONTROL_PROVENANCE.values() for column in columns)
+_ADDITIVE_HISTORY_COLUMNS = {
+    "spark_execution_id": "VARCHAR(256)",
+    "consumed_finance_release_id": "VARCHAR(64)",
+}
 _RECEIPT_COLUMNS = (
     "scope", "execution_id", "idempotency_key", "publication_id",
     "prior_publication_id", "publication_sequence", "published_at", "published_tables",
@@ -191,6 +205,8 @@ _HISTORY_DDL = f"""
         closed_hour_exclusive INTEGER,
         coverage_status VARCHAR(32),
         incomplete_partitions INTEGER,
+        spark_execution_id VARCHAR(256),
+        consumed_finance_release_id VARCHAR(64),
         UNIQUE (scope, idempotency_key),
         UNIQUE (scope, publication_sequence)
     )
@@ -438,10 +454,24 @@ def _ensure_history(conn: Any, dialect: str) -> None:
         _exec(conn, _HISTORY_DDL, dialect)
 
 
-def _read_receipt(conn: Any, scope: str, key: str, dialect: str) -> dict[str, Any] | None:
+def _upgrade_history(conn: Any, dialect: str) -> None:
+    columns = _columns(conn, "control", _HISTORY_TABLE, dialect)
+    for column, sql_type in _ADDITIVE_HISTORY_COLUMNS.items():
+        if column not in columns:
+            _exec(conn, f"ALTER TABLE {_HISTORY} ADD COLUMN {column} {sql_type}", dialect)
+
+
+def _read_receipt(
+    conn: Any, scope: str, key: str, dialect: str, *, legacy_columns: set[str] | None = None,
+) -> dict[str, Any] | None:
+    selected = [
+        f"CAST(NULL AS {_ADDITIVE_HISTORY_COLUMNS[column]}) AS {column}"
+        if legacy_columns and column in legacy_columns else column
+        for column in _RECEIPT_COLUMNS
+    ]
     rows = _query(
         conn,
-        f"SELECT {', '.join(_RECEIPT_COLUMNS)} FROM {_HISTORY} "
+        f"SELECT {', '.join(selected)} FROM {_HISTORY} "
         "WHERE scope = %s AND idempotency_key = %s LIMIT 2",
         (scope, key),
         dialect,
@@ -468,7 +498,8 @@ def get_committed_publication(
     _validate_id("idempotency_key", idempotency_key, 512)
     if not _table_exists(conn, "control", _HISTORY_TABLE, dialect):
         return None
-    return _read_receipt(conn, scope, idempotency_key, dialect)
+    legacy_columns = _ADDITIVE_HISTORY_COLUMNS.keys() - set(_columns(conn, "control", _HISTORY_TABLE, dialect))
+    return _read_receipt(conn, scope, idempotency_key, dialect, legacy_columns=legacy_columns)
 
 
 def _verify_audited_counts(
@@ -514,6 +545,101 @@ def _live_provenance(
         if available:
             provenance.update(zip(available, rows[0], strict=True))
     return provenance
+
+
+def _verify_customer_360_candidate(
+    conn: Any,
+    columns: dict[tuple[str, str], list[str]],
+    expected_spark_execution_id: str | None,
+    allow_untracked_spark: bool,
+    dialect: str,
+) -> None:
+    if CUSTOMER_360_CONTROL not in columns:
+        if expected_spark_execution_id is not None:
+            raise RuntimeError("WAP publish aborted: missing Customer 360 candidate control")
+        return
+    fields = _CONTROL_PROVENANCE[CUSTOMER_360_CONTROL]
+    required = {*fields, "published_at"}
+    if not required.issubset(columns[CUSTOMER_360_CONTROL]):
+        raise RuntimeError("WAP publish aborted: Customer 360 candidate control is missing lineage columns")
+    rows = _query(
+        conn,
+        f"SELECT {', '.join(fields)}, published_at FROM control_pending.customer_360_publication LIMIT 2",
+        (),
+        dialect,
+    )
+    if len(rows) != 1 or rows[0][2] is not None:
+        raise RuntimeError("WAP publish aborted: Customer 360 candidate control must be one fresh, unstamped row")
+    spark_execution_id, finance_release_id, _ = rows[0]
+    if spark_execution_id is not None or not allow_untracked_spark:
+        _validate_id("Customer 360 Spark execution ID", spark_execution_id, 256)
+    if expected_spark_execution_id is not None and spark_execution_id != expected_spark_execution_id:
+        raise RuntimeError("WAP publish aborted: Customer 360 candidate does not match the pinned Spark attempt")
+    if finance_release_id is not None:
+        _validate_id("Customer 360 consumed Finance release ID", finance_release_id, 64)
+    if "finance_release_id" not in columns.get(("marketing", "dim_customer"), []):
+        raise RuntimeError("WAP publish aborted: Customer 360 candidate is missing dim_customer Finance lineage")
+    predicate = "finance_release_id IS NOT NULL"
+    params = ()
+    if finance_release_id is not None:
+        predicate = "finance_release_id <> %s OR finance_release_id IS NULL"
+        params = (finance_release_id,)
+    if _query(conn, f"SELECT 1 FROM marketing_pending.dim_customer WHERE {predicate} LIMIT 1", params, dialect):
+        raise RuntimeError("WAP publish aborted: Customer 360 dim_customer has mixed or mismatched Finance lineage")
+
+
+def _loyalty_mapping_changed(conn: Any, dialect: str) -> bool:
+    # Install/upgrade reconciles all existing POS keys once. Afterwards, an
+    # hourly graph with no loyalty changes does not scan historical sales.
+    if not _table_exists(conn, "control", "customer_360_publication", dialect):
+        return True
+    return bool(_query(conn, """
+        WITH old_mapping AS (
+            SELECT identifier_value, customer_key FROM marketing.identity_graph WHERE identifier_type = 'loyalty_id'
+        ), new_mapping AS (
+            SELECT identifier_value, customer_key FROM marketing_pending.identity_graph
+            WHERE identifier_type = 'loyalty_id'
+        )
+        SELECT 1 FROM old_mapping o FULL JOIN new_mapping n ON o.identifier_value = n.identifier_value
+        WHERE o.customer_key IS NULL OR n.customer_key IS NULL OR o.customer_key <> n.customer_key
+        LIMIT 1
+    """, (), dialect))
+
+
+def _align_sales_identity(conn: Any, dialect: str) -> None:
+    """Keep the live POS foreign key on the same committed graph as Marketing.
+
+    Called under the WAP writer transaction. Only the derived foreign key is
+    written: no POS input is read and no recognized money or release is changed.
+    """
+    graph_columns = {"identifier_type", "identifier_value", "customer_key"}
+    if not graph_columns.issubset(_columns(conn, "marketing", "identity_graph", dialect)):
+        return
+    if not {"loyalty_id", "customer_key"}.issubset(_columns(conn, "finance", "fact_sales", dialect)):
+        return
+    graph = "marketing.identity_graph"
+    if _query(conn, f"""
+        SELECT 1 FROM {graph}
+        WHERE identifier_type = 'loyalty_id'
+        GROUP BY identifier_value
+        HAVING COUNT(*) > 1 OR COUNT(customer_key) <> 1
+        LIMIT 1
+    """, (), dialect):
+        raise RuntimeError("WAP publish aborted: invalid loyalty mapping for POS customer keys")
+    _exec(conn, f"""
+        UPDATE finance.fact_sales
+        SET customer_key = mapping.customer_key
+        FROM {graph} AS mapping
+        WHERE mapping.identifier_type = 'loyalty_id' AND mapping.identifier_value = fact_sales.loyalty_id
+          AND (fact_sales.customer_key IS NULL OR fact_sales.customer_key <> mapping.customer_key)
+    """, dialect)
+    _exec(conn, f"""
+        UPDATE finance.fact_sales SET customer_key = NULL
+        WHERE fact_sales.customer_key IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM {graph} AS mapping
+            WHERE mapping.identifier_type = 'loyalty_id' AND mapping.identifier_value = fact_sales.loyalty_id
+        )
+    """, dialect)
 
 
 def _append_receipt(
@@ -600,6 +726,8 @@ def publish_gold(
     idempotency_key: str | None = None,
     audit_result: dict[str, Any] | None = None,
     expected_source_delivery_id: str | None = None,
+    expected_spark_execution_id: str | None = None,
+    allow_untracked_spark: bool = False,
 ) -> dict[str, Any]:
     """Replace live Gold rows and record the receipt in one transaction.
 
@@ -609,6 +737,9 @@ def publish_gold(
     The pending tables must hold all live columns. If supplied, ``audit_result``
     binds the publication set and pending row counts (not row contents) to the
     row-count reconciliation gate. Only published controls supply provenance.
+    A Customer 360 control records the inputs captured at build time; publish
+    never rereads the live Finance control. Allow untracked Spark only for
+    fixture builds with no Spark execution.
 
     Reuse ``idempotency_key`` within ``scope`` to recover the same receipt
     after an ambiguous commit. An execution ID, when supplied, doubles as the
@@ -629,6 +760,8 @@ def publish_gold(
     _validate_id("idempotency_key", key, 512)
     if execution_id is not None:
         _validate_id("execution_id", execution_id, 512)
+    if expected_spark_execution_id is not None:
+        _validate_id("expected_spark_execution_id", expected_spark_execution_id, 256)
     published = [f"{schema}.{table}" for schema, table in tables]
     # Both functions are transaction-stable: a new control row and its
     # history receipt carry the same publication timestamp.
@@ -645,20 +778,39 @@ def publish_gold(
             # Redshift unique constraints are informational. Serialize WAP
             # writers before receipt lookup and prior-sequence calculation.
             _exec(conn, f"LOCK TABLE {_HISTORY}", dialect)
+        _upgrade_history(conn, dialect)
         receipt = _read_receipt(conn, scope, key, dialect)
         if receipt is not None:
-            if set(receipt["published"]) != set(published) or (
+            committed_tables = set(receipt["published"])
+            legacy_marketing = (
+                scope == "marketing"
+                and table_set == set(MARKETING_TABLES)
+                and receipt["spark_execution_id"] is None
+                and committed_tables == set(published) - {"control.customer_360_publication"}
+            )
+            if (committed_tables != set(published) and not legacy_marketing) or (
                 execution_id is not None and receipt["execution_id"] != execution_id
             ):
                 raise ValueError("WAP idempotency key already committed for a different execution or table set")
             if expected_source_delivery_id is not None and receipt["source_delivery_id"] != expected_source_delivery_id:
                 raise ValueError("WAP idempotency key already committed for a different POS delivery")
+            if expected_spark_execution_id is not None and receipt["spark_execution_id"] != expected_spark_execution_id:
+                raise ValueError("WAP idempotency key already committed without the expected Spark attempt")
             _commit(conn, dialect)
             return {**receipt, "replayed": True}
 
         plan = _plan_publication(conn, tables, dialect)
         if audit_result is not None:
             _verify_audited_counts(conn, tables, scope, audit_result, dialect)
+        columns_by_table = {(schema, table): cols for schema, table, _, cols, _ in plan}
+        _verify_customer_360_candidate(
+            conn, columns_by_table, expected_spark_execution_id, allow_untracked_spark, dialect,
+        )
+        align_sales_keys = ("finance", "fact_sales") in table_set
+        if {"identifier_type", "identifier_value", "customer_key"}.issubset(
+            columns_by_table.get(("marketing", "identity_graph"), ()),
+        ):
+            align_sales_keys |= _loyalty_mapping_changed(conn, dialect)
         for schema, table, live_exists, columns, added in plan:
             if (schema, table) in _CONTROL_PROVENANCE:
                 _exec(
@@ -673,9 +825,9 @@ def publish_gold(
                 add_columns=added,
             ):
                 _exec(conn, sql, dialect)
-        provenance = _live_provenance(
-            conn, {(schema, table): cols for schema, table, _, cols, _ in plan}, dialect,
-        )
+        if align_sales_keys:
+            _align_sales_identity(conn, dialect)
+        provenance = _live_provenance(conn, columns_by_table, dialect)
         if expected_source_delivery_id is not None and provenance["source_delivery_id"] != expected_source_delivery_id:
             raise RuntimeError("WAP publish aborted: POS candidate does not match the pinned delivery")
         receipt = _append_receipt(
@@ -793,17 +945,24 @@ def _airflow_entrypoint(
         else:
             if __package__:
                 from .metadata_airflow import execution_id_for_context
+                from .spark_steps import SPARK_EXECUTION_XCOM
             else:
                 from metadata_airflow import execution_id_for_context
+                from spark_steps import SPARK_EXECUTION_XCOM
 
             ti = context["ti"]
             execution_id = execution_id_for_context(context)
             audit_result = ti.xcom_pull(task_ids="row_count_reconciliation") or {}
             delivery = ti.xcom_pull(task_ids="pin_pos_delivery") if scope == "finance" else None
             expected_source_delivery_id = json.loads(delivery)["run_id"] if delivery is not None else None
+            expected_spark_execution_id = (
+                ti.xcom_pull(task_ids="spark_identity_resolution", key=SPARK_EXECUTION_XCOM)
+                if scope == "marketing" else None
+            )
             result = publish_gold(
                 conn, tables, scope=scope, execution_id=execution_id, audit_result=audit_result,
                 expected_source_delivery_id=expected_source_delivery_id,
+                expected_spark_execution_id=expected_spark_execution_id,
             )
     finally:
         conn.close()

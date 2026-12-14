@@ -6,15 +6,20 @@
     on_schema_change='append_new_columns',
     dist='customer_key',
     sort='session_date_key',
-    post_hook="delete from {{ this }} where session_id not in (select session_id from {{ ref('int_session_reconstruction') }})"
+    post_hook="
+        delete from {{ this }}
+        where not exists (
+            select 1 from {{ ref('int_session_reconstruction') }} s
+            where s.session_id = {{ adapter.quote(this.identifier) }}.session_id
+        )"
   )
 }}
 
 /*
   Session-grain customer behavior fact.
 
-  Grain: one row per session_id (int_session_reconstruction): the producer's
-  session_instance_id, or 'legacy:<client>:<session>' for pre-1.3 events.
+  Grain: one row per session_id (int_session_reconstruction): a client-scoped
+  instance, or a client-scoped producer session for pre-1.3 events.
   customer_key is NULL for anonymous and ambiguous sessions
   (attribution_status says which).
 

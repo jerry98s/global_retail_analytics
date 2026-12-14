@@ -1,4 +1,4 @@
-"""Execute the real PySpark/GraphFrames identity path on a tiny graph.
+"""Execute the real Spark identity path on a tiny graph.
 
 This is intentionally a standalone spark-submit smoke test rather than a
 pytest unit test. It verifies that the DataFrame implementation matches the
@@ -19,6 +19,7 @@ from pyspark.sql import SparkSession
 
 from spark.identity_resolution import graph_logic as reference
 from spark.identity_resolution.consumer_exports import read_current
+from spark.identity_resolution.customer_keys import FIRST_ALLOCATED_KEY
 from spark.identity_resolution.identity_resolution_job import (
     assign_resolution,
     build_edges,
@@ -32,6 +33,7 @@ CLICKSTREAM_SCHEMA = (
     "event_id string, event_type string, event_time string, session_instance_id string, "
     "client_id string, customer_id string, properties string"
 )
+COLLISION_ACCOUNTS = ("collision-17008", "collision-18422")
 
 
 def _login(event_id, time, instance, client, customer, loyalty=None, verified=None):
@@ -78,6 +80,9 @@ CLICKSTREAM_ROWS = [
     # Blank identifiers never become nodes or associations.
     _event("e14", "page_view", "2026-08-30 08:00:00", "si-9", "c-blank", " "),
     _event("e15", "page_view", "2026-08-30 08:01:00", "si-9", " ", "C-orphan"),
+    # Disconnected accounts with the same legacy hash must remain separate.
+    _event("e17", "page_view", "2026-08-30 09:00:00", "si-11", "c-collision-1", COLLISION_ACCOUNTS[0]),
+    _event("e18", "page_view", "2026-08-30 09:01:00", "si-12", "c-collision-2", COLLISION_ACCOUNTS[1]),
 ]
 
 POS_ROWS = [{"loyalty_id": " L1001 "}, {"loyalty_id": " "}, {"loyalty_id": "L9001"}]
@@ -110,10 +115,10 @@ def main() -> None:
             SparkSession.builder.master("local[2]")
             .appName("verify-spark-identity")
             .config("spark.ui.enabled", "false")
+            .config("spark.sql.shuffle.partitions", "4")
             .getOrCreate()
         )
         try:
-            spark.sparkContext.setCheckpointDir(str(Path(tmp).resolve()))
             clickstream = spark.createDataFrame(CLICKSTREAM_ROWS, CLICKSTREAM_SCHEMA)
             pos = spark.createDataFrame(POS_ROWS, "loyalty_id string")
             claims = loyalty_claims(clickstream)
@@ -128,7 +133,8 @@ def main() -> None:
             )
 
             # Consumers never glob an Iceberg table's data directory. Verify
-            # the manifest exposes exactly the latest run and old runs prune.
+            # the manifest exposes exactly the latest run and older runs are
+            # retained for pinned readers.
             consumer_root = (Path(tmp) / "consumer-current").resolve().as_uri()
             write_consumer_exports(resolution, edges, claims, associations, consumer_root)
             second = resolution.filter("identifier_value = 'L1001'")
@@ -142,8 +148,8 @@ def main() -> None:
                 raise SystemExit("consumer_current manifest did not expose the latest run")
             runs = [p for p in (Path(tmp) / "consumer-current" / "identity_resolution").iterdir()
                     if p.name.startswith("run=")]
-            if len(runs) != 2:
-                raise SystemExit(f"expected current + previous run kept, found {len(runs)}")
+            if len(runs) != 3:
+                raise SystemExit(f"expected current + both previous runs kept, found {len(runs)}")
         finally:
             spark.stop()
 
@@ -160,6 +166,8 @@ def main() -> None:
         "unverified claim does not merge": key[("customer_id", "C4001")] != key[("loyalty_id", "L1001")],
         "string flag does not merge": key[("customer_id", "C4002")] != key[("loyalty_id", "L1001")],
         "legacy value match does not merge": key[("customer_id", "L1001")] != key[("loyalty_id", "L1001")],
+        "legacy hash collisions stay separate": tuple(key[("customer_id", c)] for c in COLLISION_ACCOUNTS)
+        == (916_695, FIRST_ALLOCATED_KEY),
         "no device identities": all(t != "client_id" for t, _ in resolution_keys),
         "no blank identifiers": all(v.strip() for _, v in resolution_keys),
     }
@@ -167,7 +175,7 @@ def main() -> None:
     if failed:
         raise SystemExit(f"identity rules violated: {failed}")
 
-    print(f"PASS: Spark GraphFrames matches reference logic ({len(resolution_keys)} identifiers, "
+    print(f"PASS: Spark identity resolution matches reference logic ({len(resolution_keys)} identifiers, "
           f"{len(actual[1])} edges, {len(actual[2])} claims, {len(actual[3])} associations).")
 
 

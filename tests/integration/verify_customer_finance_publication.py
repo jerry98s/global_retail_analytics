@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import sys
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -35,7 +36,7 @@ _PUBLISH = [
     ("control", "pos_financial_publication"),
 ]
 _PRODUCTS = ("loyalty_purchase_daily", "loyalty_refunds_daily", "pos_financial_publication")
-_RFM = ("int_customer_financial_activity", "int_rfm_scoring")
+_CUSTOMER = ("int_customer_financial_activity", "int_rfm_scoring", "dim_customer")
 
 pytestmark = [
     pytest.mark.integration_duckdb,
@@ -50,6 +51,8 @@ def _dbt(
     cmd = [_DBT, command, "--profiles-dir", str(tmp), "--target", "local"]
     if models:
         cmd += ["--select", *models]
+    if command == "build":
+        cmd += ["--indirect-selection", "cautious"]
     if variables:
         cmd += ["--vars", json.dumps(variables)]
     env = {
@@ -114,10 +117,16 @@ def finance_db(tmp_path: Path) -> Path:
               (20261123, 20261122, 'RV', 1, 'VOID', 1, 'L1001', 2, 'COMPLETED', 'VOIDED_SALE', false, 1, 100.00),
               (20261123, 20261123, 'RA', 1, 'ANON', 1, null, 2, 'COMPLETED', 'ELIGIBLE', true, 1, 2.10);
             create table intermediate.int_identity_resolution (
-                identifier_type varchar, identifier_value varchar, customer_key bigint
+                identifier_type varchar, identifier_value varchar, customer_key bigint,
+                component_rep_type varchar, component_rep_node varchar
             );
             insert into intermediate.int_identity_resolution values
-                ('loyalty_id', 'L1001', 101), ('loyalty_id', 'L2002', 202);
+                ('loyalty_id', 'L1001', 101, 'loyalty_id', 'loyalty:L1001'),
+                ('loyalty_id', 'L2002', 202, 'loyalty_id', 'loyalty:L2002'),
+                ('customer_id', 'C4004', 404, 'customer_id', 'customer:C4004');
+            create table intermediate.int_customer_consent (
+                customer_key bigint, marketing_consent boolean, analytics_consent boolean
+            );
             """
         )
     if not (_DBT_DIR / "dbt_packages" / "dbt_utils").is_dir():
@@ -145,7 +154,7 @@ def _candidate(db: Path, source: str) -> None:
 
 
 def _rfm(db: Path) -> dict[int, tuple]:
-    _dbt(db.parent, "run", _RFM, wap_phase="pending")
+    _dbt(db.parent, "run", _CUSTOMER, wap_phase="pending")
     return {
         key: (recency, orders, monetary, refunded, net)
         for key, recency, orders, monetary, refunded, net in _rows(
@@ -157,6 +166,23 @@ def _rfm(db: Path) -> dict[int, tuple]:
             """,
         )
     }
+
+
+def _profiles(db: Path) -> list[tuple]:
+    return _rows(
+        db,
+        """
+        select customer_key, loyalty_id, graph_anchor_type, graph_anchor_value, associated_loyalty_count,
+               sales_before_refunds, recognized_refund_amount, refund_adjusted_spend,
+               purchase_frequency, last_purchase_date
+        from marketing_pending.dim_customer
+        order by customer_key
+        """,
+    )
+
+
+_NO_RELEASE = (404, None, "customer_id", "C4004", 0, None, None, None, None, None)
+_NO_ACTIVITY = (404, None, "customer_id", "C4004", 0, Decimal(0), Decimal(0), Decimal(0), 0, None)
 
 
 def _financial_totals(db: Path) -> list[tuple]:
@@ -184,9 +210,32 @@ def test_committed_finance_replay_merge_and_empty_day(finance_db: Path) -> None:
     )
     # A complete pending release is still invisible to a first marketing run.
     assert _rfm(db) == {}
+    assert _profiles(db)[-1] == _NO_RELEASE
     assert _rows(
         db, "select distinct finance_release_id from intermediate.int_customer_financial_activity"
     ) == [(None,)]
+    before_invocation = datetime.now(timezone.utc).replace(tzinfo=None)
+    _dbt(db.parent, "build", ("dim_customer",), wap_phase="pending")
+    after_invocation = datetime.now(timezone.utc).replace(tzinfo=None)
+    clock_query = (
+        "select distinct marketing_eligibility_checked_at, marketing_eligibility_expires_at "
+        "from marketing_pending.dim_customer"
+    )
+    (checked_at, expires_at), = _rows(db, clock_query)
+    assert before_invocation <= checked_at <= after_invocation
+    assert expires_at == checked_at + timedelta(hours=2)
+    _dbt(
+        db.parent, "run", ("dim_customer",), wap_phase="pending",
+        marketing_eligibility_horizon_hours=1,
+    )
+    (checked_at, expires_at), = _rows(db, clock_query)
+    assert expires_at == checked_at + timedelta(hours=1)
+    invalid_horizon = _dbt(
+        db.parent, "run", ("dim_customer",), wap_phase="pending",
+        marketing_eligibility_horizon_hours=0, exit_code=2,
+    )
+    assert "marketing_eligibility_horizon_hours must be a positive integer" in invalid_horizon
+
     _publish(db)
     assert _rows(
         db, "select source_delivery_id, coverage_through_date_key, last_purchase_date_key, "
@@ -220,8 +269,34 @@ def test_committed_finance_replay_merge_and_empty_day(finance_db: Path) -> None:
         ("unmapped", 1, Decimal("22.00"), Decimal("0.00"), Decimal("22.00")),
     ]
 
+    # Give the first two cards one current profile and map the previously
+    # unmapped card to a second profile. The committed release does not change.
     with duckdb.connect(str(db)) as con:
-        con.execute("update intermediate.int_identity_resolution set customer_key = 101")
+        con.execute(
+            "update intermediate.int_identity_resolution "
+            "set customer_key = 101, component_rep_node = 'loyalty:L1001' "
+            "where identifier_value = 'L2002'"
+        )
+        con.execute(
+            "insert into intermediate.int_identity_resolution values "
+            "('loyalty_id', 'L3003', 303, 'loyalty_id', 'loyalty:L3003')"
+        )
+    assert _rfm(db) == {
+        101: (1, 4, Decimal("171.00"), Decimal("46.00"), Decimal("125.00")),
+        303: (2, 1, Decimal("22.00"), Decimal("0.00"), Decimal("22.00")),
+    }
+    assert _profiles(db) == [
+        (101, "L2002", "loyalty_id", "L1001", 2, Decimal(171), Decimal(46), Decimal(125), 4, date(2026, 11, 22)),
+        (303, "L3003", "loyalty_id", "L3003", 1, Decimal(22), Decimal(0), Decimal(22), 1, date(2026, 11, 21)),
+        _NO_ACTIVITY,
+    ]
+
+    with duckdb.connect(str(db)) as con:
+        con.execute(
+            "update intermediate.int_identity_resolution "
+            "set customer_key = 101, component_rep_node = 'loyalty:L1001' "
+            "where identifier_value = 'L3003'"
+        )
         clone_live_to_pending(con, _PUBLISH, dialect="duckdb")
         con.execute("update finance_pending.fact_sales set is_voided = true where transaction_id = 'T1'")
         con.execute(
@@ -230,8 +305,11 @@ def test_committed_finance_replay_merge_and_empty_day(finance_db: Path) -> None:
             "where original_transaction_id = 'T1'"
         )
     _candidate(db, "delivery-b")
-    assert _rfm(db) == {101: (1, 4, Decimal("171.00"), Decimal("46.00"), Decimal("125.00"))}
-    assert _financial_totals(db) == finance_totals
+    assert _rfm(db) == {101: (1, 5, Decimal("193.00"), Decimal("46.00"), Decimal("147.00"))}
+    assert _profiles(db) == [
+        (101, "L3003", "loyalty_id", "L1001", 3, Decimal(193), Decimal(46), Decimal(147), 5, date(2026, 11, 22)),
+        _NO_ACTIVITY,
+    ]
 
     previous_control = _rows(db, "select * from control.pos_financial_publication")
     with duckdb.connect(str(db)) as con:
@@ -261,8 +339,13 @@ def test_committed_finance_replay_merge_and_empty_day(finance_db: Path) -> None:
     _candidate(db, "delivery-b")
     _dbt(db.parent, "test", ("pos_loyalty_finance_reconciles",), wap_phase="pending")
     _publish(db)
-    expected = {101: (1, 3, Decimal("125.00"), Decimal("0.00"), Decimal("125.00"))}
+    expected = {101: (1, 4, Decimal("147.00"), Decimal("0.00"), Decimal("147.00"))}
+    restated_profiles = [
+        (101, "L3003", "loyalty_id", "L1001", 3, Decimal(147), Decimal(0), Decimal(147), 4, date(2026, 11, 22)),
+        _NO_ACTIVITY,
+    ]
     assert _rfm(db) == expected
+    assert _profiles(db) == restated_profiles
     assert not _rows(db, "select * from finance.loyalty_purchase_daily where date_key = 20261120")
     assert not _rows(db, "select * from finance.loyalty_refunds_daily")
 
@@ -271,6 +354,7 @@ def test_committed_finance_replay_merge_and_empty_day(finance_db: Path) -> None:
     _candidate(db, "delivery-b")
     _publish(db)
     assert _rfm(db) == expected
+    assert _profiles(db) == restated_profiles
 
 
 def test_sale_restatement_changes_attribution_on_later_return_days(finance_db: Path) -> None:

@@ -28,7 +28,7 @@ from orchestration.airflow.plugins.wap_publish import WAP_TABLES  # noqa: E402
 
 RUN_COLUMNS = frozenset({
     "export_run_id", "run", "computed_at", "last_updated_at", "finance_release_id",
-    "published_at", "finance_published_at",
+    "published_at", "finance_published_at", "spark_execution_id",
 })
 
 SPARK_EXPORTS = [

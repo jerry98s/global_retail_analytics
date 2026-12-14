@@ -2,8 +2,8 @@
 
 This module is the single source of truth for the *rules* of identity
 resolution: node naming, the one merge edge, component representative
-priority, confidence scores, resolution methods, the deterministic
-customer_key formula, loyalty-link claims and device-session associations.
+priority, confidence scores, resolution methods, loyalty-link claims and
+device-session associations. ``customer_keys`` plans representative keys.
 
 Merge rule: only a login that the account verified to a loyalty card
 (``loyalty_link_verified: true``, envelope 1.3.0+) creates an edge. Devices
@@ -13,7 +13,7 @@ no verification evidence, so they never create edges.
 
 Two engines execute these rules:
 
-- ``identity_resolution_job.py`` — PySpark + GraphFrames on EMR (cloud) or
+- ``identity_resolution_job.py`` — PySpark on EMR (cloud) or
   local PySpark, writing ``silver.identity_resolution``,
   ``silver.identity_edges``, ``silver.loyalty_link_claims`` and
   ``silver.device_session_associations``.
@@ -21,16 +21,18 @@ Two engines execute these rules:
   DuckDB CI chain, so the fixtures can never drift from the rules without CI
   failing.
 
-customer_key parity: the formula below is byte-identical to the dbt macro
-``generate_customer_key`` (md5, first 8 hex chars, base-16, mod 1e8, +1).
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass
 from typing import Iterable, Optional
+
+try:
+    from .customer_keys import RegistryInput, plan_registry
+except ImportError:
+    from customer_keys import RegistryInput, plan_registry
 
 # Node ID prefixes (canonical graph node = "<prefix><identifier value>").
 PREFIX_LOYALTY = "loyalty:"
@@ -64,9 +66,6 @@ EVIDENCE_SIGNED_IN_SESSION = "signed_in_session"
 END_LOGOUT = "logout"
 END_LAST_EVENT = "last_event"
 
-CUSTOMER_KEY_MODULUS = 100_000_000
-
-
 def normalize_identifier(value: object) -> Optional[str]:
     """Return a trimmed, non-empty identifier or ``None``.
 
@@ -78,12 +77,6 @@ def normalize_identifier(value: object) -> Optional[str]:
         return None
     normalized = str(value).strip()
     return normalized or None
-
-
-def customer_key(canonical_node: str) -> int:
-    """Deterministic key in [1, 1e8) — identical to dbt generate_customer_key."""
-    digest_prefix = hashlib.md5(canonical_node.encode("utf-8")).hexdigest()[:8]
-    return int(digest_prefix, 16) % CUSTOMER_KEY_MODULUS + 1
 
 
 def split_node(node: str) -> tuple[str, str]:
@@ -227,6 +220,7 @@ def build_edges(claims: Iterable[LoyaltyClaim]) -> list[Edge]:
 class _UnionFind:
     def __init__(self, nodes: Iterable[str]) -> None:
         self._parent = {node: node for node in nodes}
+        self._size = dict.fromkeys(self._parent, 1)
 
     def find(self, node: str) -> str:
         root = node
@@ -238,12 +232,48 @@ class _UnionFind:
 
     def union(self, a: str, b: str) -> None:
         ra, rb = self.find(a), self.find(b)
-        if ra != rb:
-            self._parent[max(ra, rb)] = min(ra, rb)
+        if ra == rb:
+            return
+        if self._size[ra] < self._size[rb]:
+            ra, rb = rb, ra
+        self._parent[rb] = ra
+        self._size[ra] += self._size.pop(rb)
 
 
-def assign_resolution(nodes: Iterable[str], edges: Iterable[Edge]) -> list[ResolutionRow]:
-    """Connected components + per-identifier confidence/method assignment."""
+def linked_component_representatives(
+    pairs: Iterable[tuple[str, str]], *, max_nodes: int = 500_000,
+    max_identifier_bytes: int = 64 * 1024 * 1024,
+) -> dict[str, str]:
+    """Stream active edges and return the canonical anchor of each linked ID."""
+    groups = _UnionFind(())
+    identifier_bytes = 0
+    for src, dst in pairs:
+        for node in (src, dst):
+            if node in groups._parent:
+                continue
+            identifier_bytes += len(node.encode("utf-8"))
+            if len(groups._parent) >= max_nodes or identifier_bytes > max_identifier_bytes:
+                raise ValueError("Active identity links exceed the driver capacity for component assignment")
+            groups._parent[node] = node
+            groups._size[node] = 1
+        groups.union(src, dst)
+
+    anchors: dict[str, str] = {}
+    for node in groups._parent:
+        root = groups.find(node)
+        anchor = anchors.get(root)
+        if anchor is None or node_sort_key(node) < node_sort_key(anchor):
+            anchors[root] = node
+    return {node: anchors[groups.find(node)] for node in groups._parent}
+
+
+def assign_resolution(
+    nodes: Iterable[str],
+    edges: Iterable[Edge],
+    *,
+    registry: RegistryInput | None = None,
+) -> list[ResolutionRow]:
+    """Resolve each component using its representative's registry assignment."""
     node_list = sorted(set(nodes))
     uf = _UnionFind(node_list)
     for edge in edges:
@@ -259,6 +289,7 @@ def assign_resolution(nodes: Iterable[str], edges: Iterable[Edge]) -> list[Resol
         for member in members:
             rep_by_node[member] = rep
 
+    keys = plan_registry(rep_by_node.values(), registry)
     rows: list[ResolutionRow] = []
     for node in node_list:
         identifier_type, identifier_value = split_node(node)
@@ -277,7 +308,7 @@ def assign_resolution(nodes: Iterable[str], edges: Iterable[Edge]) -> list[Resol
             ResolutionRow(
                 identifier_type=identifier_type,
                 identifier_value=identifier_value,
-                customer_key=customer_key(rep),
+                customer_key=keys[rep],
                 confidence_score=confidence,
                 resolution_method=method,
                 component_rep_node=rep,
@@ -329,12 +360,16 @@ def device_session_associations(clickstream_rows: Iterable[dict]) -> list[Device
 def resolve_identity_graph(
     clickstream_rows: Iterable[dict],
     pos_rows: Iterable[dict],
+    *,
+    registry: RegistryInput | None = None,
 ) -> tuple[list[Edge], list[ResolutionRow], list[LoyaltyClaim]]:
     """End-to-end reference pipeline over plain dicts.
 
     ``clickstream_rows`` are canonical Silver events (event_id, event_type,
     event_time, session_instance_id, client_id, customer_id, properties);
-    ``pos_rows`` need loyalty_id. Returns (edges, resolution, claims).
+    ``pos_rows`` need loyalty_id. Pass a pinned ``registry`` to use existing
+    assignments or omit it to bootstrap (e.g. for fixtures). Returns
+    (edges, resolution, claims).
     """
     clickstream = list(clickstream_rows)
     claims = loyalty_claims(clickstream)
@@ -351,4 +386,4 @@ def resolve_identity_graph(
         for row in clickstream
         if (customer_id := normalize_identifier(row.get("customer_id")))
     }
-    return edges, assign_resolution(nodes, edges), claims
+    return edges, assign_resolution(nodes, edges, registry=registry), claims

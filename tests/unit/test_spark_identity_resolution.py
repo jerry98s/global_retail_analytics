@@ -1,7 +1,7 @@
 """Unit tests for the Spark identity-resolution reference logic (ADR-003, ADR-010).
 
 ``graph_logic.py`` is the single source of truth for the identity graph
-rules; the PySpark/GraphFrames job mirrors it and the dbt seed fixtures are
+rules; the PySpark job shares it and the dbt seed fixtures are
 generated from it. These tests run the scenarios encoded in
 ``seeds/bronze/clickstream_events.csv`` (verified link, two accounts on one
 card, shared tablet, unverified claim, remembered sign-in, ambiguous
@@ -18,12 +18,32 @@ from pathlib import Path
 import pytest
 
 from spark.identity_resolution import graph_logic as gl
+from spark.identity_resolution.customer_keys import BIGINT_MAX, FIRST_ALLOCATED_KEY, legacy_customer_key, plan_registry
 
 _REPO = Path(__file__).resolve().parents[2]
 _SEEDS = _REPO / "transformation" / "dbt_project" / "seeds"
 _DBT = _REPO / "transformation" / "dbt_project"
+_COLLISION = ("customer:collision-17008", "customer:collision-18422")
 
 pytestmark = pytest.mark.unit
+
+
+def test_linked_anchors_span_a_long_chain_and_ignore_edge_order():
+    chain = [(f"customer:C{i}", f"loyalty:L{i:05d}") for i in range(10_000)]
+    chain.extend((f"customer:C{i + 1}", f"loyalty:L{i:05d}") for i in range(9_999))
+    anchors = gl.linked_component_representatives(iter(chain), max_nodes=20_000)
+    assert len(anchors) == 20_000
+    assert set(anchors.values()) == {"loyalty:L00000"}
+    assert gl.linked_component_representatives(reversed(chain)) == anchors
+
+
+def test_linked_anchor_driver_limits_fail_closed():
+    pair = [("customer:C1", "loyalty:L1")]
+    with pytest.raises(ValueError, match="driver capacity"):
+        gl.linked_component_representatives(iter(pair), max_nodes=1)
+    with pytest.raises(ValueError, match="driver capacity"):
+        gl.linked_component_representatives(iter(pair), max_identifier_bytes=1)
+    assert gl.linked_component_representatives(iter(())) == {}
 
 
 def _load_fixture() -> tuple[list[dict], list[dict]]:
@@ -70,18 +90,56 @@ def _login(event_id, customer, loyalty=None, verified=None, instance="si-1", cli
     }
 
 
-class TestCustomerKeyParity:
-    """Spark/dbt/DuckDB must produce identical keys (dbt generate_customer_key)."""
+class TestCustomerKeyRegistry:
+    def test_bootstrap_preserves_unambiguous_keys_and_resolves_a_real_collision(self) -> None:
+        winner, loser = _COLLISION
+        loyalty = "loyalty:L1001"
+        assert legacy_customer_key(winner) == legacy_customer_key(loser) == 916_695
+        expected = {
+            winner: 916_695,
+            loser: FIRST_ALLOCATED_KEY,
+            # md5('loyalty:L1001')[:8] = '47e4e738'.
+            loyalty: int("47e4e738", 16) % 100_000_000 + 1,
+        }
+        assert plan_registry([loser, winner, loyalty, loser]) == expected
+        assert plan_registry(reversed(list(expected))) == expected
 
-    def test_known_vector(self) -> None:
-        # md5('loyalty:L1001')[:8] = '47e4e738' -> int(...) % 1e8 + 1
-        assert gl.customer_key("loyalty:L1001") == int("47e4e738", 16) % 100_000_000 + 1
+    def test_post_bootstrap_never_recycles_keys_even_when_their_reps_go_dormant(self) -> None:
+        winner, loser = _COLLISION
+        previous = {loser: 916_695, "customer:dormant": FIRST_ALLOCATED_KEY + 9}
+        active = [winner, "loyalty:new:id", "customer:\N{SNOWMAN}"]
+        planned = plan_registry(active, previous)
+        assert planned == plan_registry(reversed(active), list(reversed(list(previous.items()))))
+        assert planned == plan_registry(active, planned)
+        assert {rep: planned[rep] for rep in previous} == previous
+        assert {planned[rep] for rep in active} == set(range(FIRST_ALLOCATED_KEY + 10, FIRST_ALLOCATED_KEY + 13))
+        assert plan_registry([loser], planned)[loser] == 916_695
 
-    def test_range_and_determinism(self) -> None:
-        for node in ("loyalty:L1001", "customer:C2001"):
-            key = gl.customer_key(node)
-            assert 1 <= key < 100_000_001
-            assert key == gl.customer_key(node)
+    def test_initialized_empty_registry_does_not_reopen_legacy_range(self) -> None:
+        winner, _ = _COLLISION
+        assert plan_registry([winner], {}) == {winner: FIRST_ALLOCATED_KEY}
+
+    @pytest.mark.parametrize(
+        "registry",
+        [
+            [("customer:A", 1), ("customer:B", 1)],
+            [("customer:A", 1), ("customer:A", 2)],
+            [("customer:A", 1), ("customer:A", 1)],
+            [("customer:A", 0)],
+            [("customer:A", True)],
+            [("customer:A", BIGINT_MAX + 1)],
+            [("", 1)],
+        ],
+    )
+    def test_malformed_registry_fails_even_if_no_rep_is_active(self, registry) -> None:
+        with pytest.raises(ValueError, match="registry|representative"):
+            plan_registry([], registry)
+
+    def test_bigint_capacity_checks_only_new_reps(self) -> None:
+        existing = {"customer:dormant": BIGINT_MAX}
+        assert plan_registry([], existing) == existing
+        with pytest.raises(ValueError, match="exhausted"):
+            plan_registry(["customer:new"], existing)
 
 
 class TestEdges:
@@ -137,6 +195,25 @@ class TestEdges:
 
 
 class TestResolution:
+    def test_disconnected_reps_with_colliding_legacy_hashes_remain_distinct(self) -> None:
+        winner, loser = _COLLISION
+        clickstream = [_login("e1", winner.split(":")[1]), _login("e2", loser.split(":")[1])]
+        no_edges, rows, _ = gl.resolve_identity_graph(clickstream, [])
+        assert not no_edges
+        assert {row.component_rep_node: row.customer_key for row in rows} == {
+            winner: 916_695, loser: FIRST_ALLOCATED_KEY,
+        }
+
+    def test_verified_component_merge_and_split_preserve_dormant_assignment(self) -> None:
+        customer = "customer:account"
+        loyalty = "loyalty:card"
+        registry = plan_registry([customer, loyalty])
+        pos = [{"loyalty_id": "card"}]
+        _, merged, _ = gl.resolve_identity_graph([_login("e1", "account", "card", True)], pos, registry=registry)
+        _, split, _ = gl.resolve_identity_graph([_login("e2", "account", "card", False)], pos, registry=registry)
+        assert {row.customer_key for row in merged} == {registry[loyalty]}
+        assert {row.component_rep_node: row.customer_key for row in split} == registry
+
     def test_verified_link_shares_the_anchor_key(self, resolved) -> None:
         _, rows, _ = resolved
         assert _key(rows, "customer_id", "C1001") == _key(rows, "loyalty_id", "L1001")
@@ -247,15 +324,19 @@ class TestDbtHandoffContract:
 
         job = (_REPO / "spark/identity_resolution/identity_resolution_job.py").read_text(encoding="utf-8")
         events = (_REPO / "spark/identity_resolution/canonical_events.py").read_text(encoding="utf-8")
-        for call in (
-            'publish(resolution, root, "identity_resolution", run_id)',
-            'publish(edges, root, "identity_edges", run_id)',
-            'publish(claims, root, "loyalty_link_claims", run_id)',
-            'publish(associations, root, "device_session_associations", run_id)',
+        for relationship, frame, name in (
+            ("OUTPUT_TABLE", "resolution", "identity_resolution"),
+            ("EDGES_TABLE", "edges", "identity_edges"),
+            ("CLAIMS_TABLE", "claims", "loyalty_link_claims"),
+            ("ASSOCIATIONS_TABLE", "associations", "device_session_associations"),
+            ("LINK_EVENTS_TABLE", "evidence", "identity_link_events"),
         ):
-            assert call in job
+            assert f'({relationship}, {frame})' in job
+            assert f'{relationship} = f"{{SILVER_CATALOG}}.silver.{name}"' in job
+        assert 'publish(frame, root, name, run_id, activate=False)' in job
+        assert 'publish_release(spark, root, "clickstream", run_id, clickstream_outputs' in job
         assert "export_inventory_hourly" not in job
-        assert "publish(frame, root, f'{stream}_{suffix}', run_id)" in events
+        assert "publish(frame, root, f'{stream}_{suffix}', run_id, activate=activate)" in events
         assert "publish(gaps, root, 'inventory_offset_gaps', run_id)" in events
         frontier = (_REPO / "spark/identity_resolution/kafka_frontier.py").read_text(encoding="utf-8")
         assert 'publish(coverage, root, "inventory_partition_coverage", run_id)' in frontier

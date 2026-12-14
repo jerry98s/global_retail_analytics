@@ -2,17 +2,30 @@ version: 2
 
 models:
   - name: dim_customer
-    description: "Type 1 customer dimension enriched with consent and RFM attributes."
+    description: "Type 1 customer dimension with graph identity, committed POS finance, RFM and explicit consent."
     columns:
       - name: customer_key
         description: "Surrogate customer key (resolved by int_identity_resolution)."
         tests: [not_null_unique]
       - name: loyalty_id
-        description: "Loyalty identifier when known (NULL for client-only / device-only customers)."
+        description: "Legacy display label (lexicographically greatest associated loyalty ID; NULL for account-only profiles). Not necessarily the graph anchor and not a primary loyalty ID or attribution key."
+      - name: graph_anchor_type
+        description: "Identifier namespace of the upstream graph representative. The representative anchors the current customer key; it does not designate a primary loyalty card."
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['loyalty_id', 'customer_id']
+      - name: graph_anchor_value
+        description: "Identifier value of the upstream graph representative, without its graph namespace prefix."
+        tests: [not_null]
+      - name: associated_loyalty_count
+        description: "Number of distinct loyalty IDs in the current graph component, including the anchor when it is a loyalty ID."
+        tests: [not_null]
       - name: email_hashed
         description: "Hashed email; NULL today (placeholder for future PII ingestion behind the marketing_consent gate)."
       - name: loyalty_tier
-        description: "Loyalty tier derived from monetary_value: platinum (>=5000), gold (>=1000), standard (<1000)."
+        description: "Loyalty tier derived from committed pre-refund sales: platinum (>=5000), gold (>=1000), otherwise standard."
         tests:
           - not_null
           - accepted_values:
@@ -34,22 +47,21 @@ models:
                 min_value: 0
                 max_value: 1
       - name: total_lifetime_value
-        description: "Legacy name for recognized historical sales before refunds. Zero when RFM is unavailable."
+        description: "Legacy name for recognized historical sales before refunds. NULL before a committed Finance release; zero with a release but no recognized purchases."
         tests:
-          - not_null
           - dbt_utils.accepted_range:
               arguments:
                 min_value: 0
       - name: sales_before_refunds
-        description: "Historical recognized POS sales for the current resolved customer."
+        description: "Committed historical recognized POS sales across the customer's mapped loyalty IDs. NULL before a Finance release; zero when no purchases are mapped."
       - name: recognized_refund_amount
-        description: "Historical recognized refunds of this customer's purchases."
+        description: "Committed historical recognized POS refunds across the customer's mapped loyalty IDs, including refund-only activity. NULL before a Finance release; zero when no refunds are mapped."
       - name: refund_adjusted_spend
-        description: "Historical sales less recognized refunds. Null until a finance release is committed."
+        description: "Committed historical sales less recognized refunds. Can be negative for refund-only activity. NULL before a Finance release; zero when no activity is mapped."
       - name: purchase_frequency
-        description: "Distinct recognized POS purchases across all mapped loyalty IDs."
+        description: "Distinct recognized POS purchases across all mapped loyalty IDs. NULL before a Finance release; zero when no purchases are mapped."
       - name: last_purchase_date
-        description: "Last recognized POS sale date for the customer."
+        description: "Last committed recognized POS sale date for the customer. NULL before a Finance release or when no purchases are mapped."
       - name: finance_release_id
         description: "Committed daily finance release consumed by this profile."
       - name: finance_coverage_through_date_key
@@ -57,10 +69,16 @@ models:
       - name: finance_published_at
         description: "Timestamp of the daily finance release, independent of profile refresh time."
       - name: marketing_consent
-        description: "Marketing consent flag: the customer's latest explicit marketing statement; false with no statement (loyalty membership is not consent)."
+        description: "Resolved explicit marketing decision from int_customer_consent; false without the required statements. Loyalty membership is not consent."
+        tests: [not_null]
+      - name: marketing_eligibility_checked_at
+        description: "UTC wall-clock start of the dbt candidate invocation. This bounds profile age; it is not statement time, publication time, or proof that the source is complete."
+        tests: [not_null]
+      - name: marketing_eligibility_expires_at
+        description: "Exclusive UTC end of the candidate's eligibility window. Calculated from marketing_eligibility_checked_at plus the positive integer dbt var marketing_eligibility_horizon_hours (default 2 hours). Expiry never confers consent."
         tests: [not_null]
       - name: analytics_consent
-        description: "Analytics consent flag: the customer's latest explicit analytics statement; false with no statement."
+        description: "Resolved explicit analytics decision from int_customer_consent; false without the required statements."
         tests: [not_null]
       - name: last_updated_at
         description: "Timestamp of last dbt refresh (current_timestamp at run time)."

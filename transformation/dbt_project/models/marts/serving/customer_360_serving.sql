@@ -6,9 +6,10 @@
 }}
 
 /*
-  Customer-grain serving view: one row per consented customer.
+  Customer-grain serving view: one row per currently eligible customer.
   marketing.customer_360_view is customer x session; this view rolls the
-  sessions up so BI and the dashboard can count customers directly.
+  sessions up so BI and the dashboard can count customers directly. Its
+  read-time consent and lease gate applies before aggregation.
   Customers with no sessions appear with session_count = 0.
 */
 

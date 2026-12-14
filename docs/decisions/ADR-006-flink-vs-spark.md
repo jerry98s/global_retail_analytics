@@ -1,7 +1,7 @@
 # ADR-006: Flink for streaming, defer Spark until Iceberg maintenance is needed
 
 **Status:** Accepted — partially revisited by ADR-010 (2026-08-29): Spark +
-GraphFrames now runs **one batch job** (identity resolution) on the existing
+Spark now runs **one batch job** (identity resolution) on the existing
 EMR cluster. Flink still owns all streaming; dbt still owns all Gold marts.
 The deferral rationale below still applies to every workload except the
 identity graph.
@@ -41,7 +41,7 @@ engine* the streaming paths use, and whether a second engine is worth running.
 batch; other Spark adoption remains deferred.**
 
 - Bronze + silver streaming paths: **Flink only.** No Spark Streaming.
-- Identity connected components: **Spark GraphFrames batch** on the existing
+- Identity connected components: **Spark batch** on the existing
   EMR cluster (ADR-010).
 - Gold marts: **dbt on Redshift** — no Spark SQL alternative.
 - Ad-hoc lake queries: **Redshift Spectrum** — no Spark SQL notebooks.
@@ -82,9 +82,9 @@ batch; other Spark adoption remains deferred.**
 - **Three Flink jobs** plus **one Spark batch job** to maintain (identity
   resolution).
 - **Same EMR cluster** runs the Flink jobs and the Spark identity step.
-- **`the EMR bootstrap on main`** pins Flink + Iceberg +
-  Kafka connector versions. The Spark identity job pins its Iceberg and
-  GraphFrames packages separately in the submit command and local image.
+- **The EMR bootstrap on main** pins Flink, Iceberg and Kafka connector
+  versions. The Spark submit command and local image pin the Iceberg
+  runtime independently.
 - **Iceberg maintenance is currently manual** via the Iceberg `Maintenance` API
   callable from Flink jobs. If small-file problems emerge before Spark is added,
   this ADR is revisited.

@@ -51,7 +51,7 @@ current model reads them.
 | Spark promotion of `bronze.clickstream_records` | `silver.clickstream_events` | `iceberg/silver/clickstream_events/data/` |
 | Spark promotion of `bronze.inventory_records` | `silver.inventory_events` | `iceberg/silver/inventory_events/data/` |
 | `inventory.events.v1` (Flink window) | `silver.inventory_hourly` | `iceberg/silver/inventory_hourly/data/` |
-| Spark GraphFrames job | `silver.identity_resolution`, `silver.identity_edges` | `iceberg/silver/identity_*/data/` |
+| Spark job | `silver.identity_resolution`, `silver.identity_edges` | `iceberg/silver/identity_*/data/` |
 
 Spark-written Silver tables, and Flink's `silver.inventory_hourly`, also have a
 `consumer_current/{table}/` export: one `run=<id>/` directory per Spark run plus

@@ -14,14 +14,15 @@ def _read(path: Path) -> str:
 
 
 class TestClickstreamDbtGapFixes:
-    def test_session_keys_on_instance_and_attributes_via_associations(self) -> None:
+    def test_session_keys_on_client_and_instance_and_attributes_via_associations(self) -> None:
         src = _read(_DBT / "models/intermediate/int_session_reconstruction.sql")
         assert "json_path_text(" in src
         assert "json_extract_path_text(properties" not in src
-        assert "session_instance_id" in src
+        assert "group by client_id, session_instance_id" in src
         assert "source('silver', 'device_session_associations')" in src
         assert "account_count = 1" in src
-        assert "'client_id'" not in src
+        assert "a.client_id = s.client_id" in src
+        assert "a.session_instance_id = s.session_instance_id" in src
 
     def test_fact_session_restates_on_fingerprint(self) -> None:
         src = _read(_DBT / "models/marts/marketing/fact_customer_session.sql")
@@ -50,7 +51,7 @@ class TestClickstreamDbtGapFixes:
 
     def test_identity_graph_runs_in_spark(self) -> None:
         # ADR-010: edges + connected components moved to the Spark
-        # GraphFrames job; dbt keeps only the thin resolution view.
+        # Spark identity job; dbt keeps only the thin resolution view.
         intermediate = _DBT / "models/intermediate"
         assert not (intermediate / "int_identity_edges.sql").exists()
         assert not (intermediate / "int_identity_components.sql").exists()

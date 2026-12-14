@@ -8,25 +8,67 @@ unit_tests:
     given:
       - input: ref('int_identity_resolution')
         rows:
-          - {identifier_type: loyalty_id, identifier_value: L1, customer_key: 100}
-          - {identifier_type: customer_id, identifier_value: C1, customer_key: 100}
-          - {identifier_type: customer_id, identifier_value: C2, customer_key: 200}
-          - {identifier_type: loyalty_id, identifier_value: L3, customer_key: 300}
+          - {identifier_type: loyalty_id, identifier_value: L1, customer_key: 100, component_rep_type: loyalty_id, component_rep_node: "loyalty:L1"}
+          - {identifier_type: customer_id, identifier_value: C1, customer_key: 100, component_rep_type: loyalty_id, component_rep_node: "loyalty:L1"}
+          - {identifier_type: customer_id, identifier_value: C2, customer_key: 200, component_rep_type: customer_id, component_rep_node: "customer:C2"}
+          - {identifier_type: loyalty_id, identifier_value: L3, customer_key: 300, component_rep_type: loyalty_id, component_rep_node: "loyalty:L3"}
       - input: ref('int_rfm_scoring')
         rows:
-          - {customer_key: 100, recency_days: 3, frequency_orders: 2, monetary_value: 1200, rfm_segment: loyal, sales_before_refunds: 1200, recognized_refund_amount: 100, refund_adjusted_spend: 1100, purchase_frequency: 2, last_purchase_date: "2026-11-04"}
+          - {customer_key: 100, recency_days: 45, rfm_segment: loyal}
       - input: ref('int_customer_financial_activity')
-        format: sql
-        rows: |
-          select 'anonymous' as attribution_status, 'finance-v1' as finance_release_id,
-                 20261107 as finance_coverage_through_date_key,
-                 timestamp '2026-11-08 01:00:00' as finance_published_at
+        rows:
+          - {attribution_status: anonymous, finance_release_id: finance-v1, finance_coverage_through_date_key: 20261107, finance_published_at: "2026-11-08 01:00:00"}
+          - {customer_key: 100, attribution_status: mapped, finance_release_id: finance-v1, sales_before_refunds: 1200, recognized_refund_amount: 100, refund_adjusted_spend: 1100, purchase_frequency: 2, last_purchase_date: "2026-09-23"}
       - input: ref('int_customer_consent')
         format: sql
         rows: |
           select 100 as customer_key, false as marketing_consent, true as analytics_consent
     expect:
       rows:
-        - {customer_key: 100, loyalty_id: L1, loyalty_tier: gold, rfm_segment: loyal, total_lifetime_value: 1200, sales_before_refunds: 1200, recognized_refund_amount: 100, refund_adjusted_spend: 1100, finance_release_id: finance-v1, marketing_consent: false, analytics_consent: true}
-        - {customer_key: 200, loyalty_id: null, loyalty_tier: standard, rfm_segment: general, total_lifetime_value: 0, sales_before_refunds: 0, recognized_refund_amount: 0, refund_adjusted_spend: 0, finance_release_id: finance-v1, marketing_consent: false, analytics_consent: false}
-        - {customer_key: 300, loyalty_id: L3, loyalty_tier: standard, rfm_segment: general, total_lifetime_value: 0, sales_before_refunds: 0, recognized_refund_amount: 0, refund_adjusted_spend: 0, finance_release_id: finance-v1, marketing_consent: false, analytics_consent: false}
+        - {customer_key: 100, loyalty_id: L1, loyalty_tier: gold, rfm_segment: loyal, churn_risk_score: 0.40, total_lifetime_value: 1200, sales_before_refunds: 1200, recognized_refund_amount: 100, refund_adjusted_spend: 1100, purchase_frequency: 2, last_purchase_date: "2026-09-23", finance_release_id: finance-v1, marketing_consent: false, analytics_consent: true}
+        - {customer_key: 200, loyalty_id: null, loyalty_tier: standard, rfm_segment: general, churn_risk_score: 0.10, total_lifetime_value: 0, sales_before_refunds: 0, recognized_refund_amount: 0, refund_adjusted_spend: 0, purchase_frequency: 0, last_purchase_date: null, finance_release_id: finance-v1, marketing_consent: false, analytics_consent: false}
+        - {customer_key: 300, loyalty_id: L3, loyalty_tier: standard, rfm_segment: general, churn_risk_score: 0.10, total_lifetime_value: 0, sales_before_refunds: 0, recognized_refund_amount: 0, refund_adjusted_spend: 0, purchase_frequency: 0, last_purchase_date: null, finance_release_id: finance-v1, marketing_consent: false, analytics_consent: false}
+
+  - name: dim_customer_keeps_refund_only_profiles_and_graph_anchor
+    description: >
+      Refund-only customers have no RFM row but still show refunds.
+      The graph anchor is distinct from the legacy loyalty label.
+    model: dim_customer
+    given:
+      - input: ref('int_identity_resolution')
+        rows:
+          - {identifier_type: loyalty_id, identifier_value: "L:1", customer_key: 100, component_rep_type: loyalty_id, component_rep_node: "loyalty:L:1"}
+          - {identifier_type: loyalty_id, identifier_value: LZ9, customer_key: 100, component_rep_type: loyalty_id, component_rep_node: "loyalty:L:1"}
+          - {identifier_type: customer_id, identifier_value: C1, customer_key: 100, component_rep_type: loyalty_id, component_rep_node: "loyalty:L:1"}
+          - {identifier_type: customer_id, identifier_value: C2, customer_key: 200, component_rep_type: customer_id, component_rep_node: "customer:C2"}
+      - input: ref('int_rfm_scoring')
+        rows: []
+      - input: ref('int_customer_financial_activity')
+        rows:
+          - {attribution_status: anonymous, finance_release_id: finance-v1, finance_coverage_through_date_key: 20261107, finance_published_at: "2026-11-08 01:00:00"}
+          - {customer_key: 100, attribution_status: mapped, finance_release_id: finance-v1, sales_before_refunds: 0, recognized_refund_amount: 46, refund_adjusted_spend: -46, purchase_frequency: 0}
+          - {attribution_status: unmapped, finance_release_id: finance-v1, sales_before_refunds: 22, recognized_refund_amount: 0, refund_adjusted_spend: 22, purchase_frequency: 1}
+      - input: ref('int_customer_consent')
+        rows: []
+    expect:
+      rows:
+        - {customer_key: 100, loyalty_id: LZ9, graph_anchor_type: loyalty_id, graph_anchor_value: "L:1", associated_loyalty_count: 2, rfm_segment: general, total_lifetime_value: 0, sales_before_refunds: 0, recognized_refund_amount: 46, refund_adjusted_spend: -46, purchase_frequency: 0, last_purchase_date: null, finance_release_id: finance-v1, finance_coverage_through_date_key: 20261107, finance_published_at: "2026-11-08 01:00:00"}
+        - {customer_key: 200, loyalty_id: null, graph_anchor_type: customer_id, graph_anchor_value: C2, associated_loyalty_count: 0, rfm_segment: general, total_lifetime_value: 0, sales_before_refunds: 0, recognized_refund_amount: 0, refund_adjusted_spend: 0, purchase_frequency: 0, last_purchase_date: null, finance_release_id: finance-v1, finance_coverage_through_date_key: 20261107, finance_published_at: "2026-11-08 01:00:00"}
+
+  - name: dim_customer_retains_profiles_without_finance_release
+    description: "An absent Finance release does not remove identity profiles or represent unknown activity as zero."
+    model: dim_customer
+    given:
+      - input: ref('int_identity_resolution')
+        rows:
+          - {identifier_type: customer_id, identifier_value: C2, customer_key: 200, component_rep_type: customer_id, component_rep_node: "customer:C2"}
+      - input: ref('int_rfm_scoring')
+        rows: []
+      - input: ref('int_customer_financial_activity')
+        rows: []
+      - input: ref('int_customer_consent')
+        rows:
+          - {customer_key: 200, marketing_consent: true, analytics_consent: false}
+    expect:
+      rows:
+        - {customer_key: 200, total_lifetime_value: null, sales_before_refunds: null, recognized_refund_amount: null, refund_adjusted_spend: null, purchase_frequency: null, last_purchase_date: null, finance_release_id: null, finance_coverage_through_date_key: null, finance_published_at: null, marketing_consent: true, analytics_consent: false}

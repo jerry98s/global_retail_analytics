@@ -1,14 +1,13 @@
 {{ config(materialized='view') }}
 
 /*
-  OneID identity resolution — thin dbt view over the Spark GraphFrames output.
+  OneID identity resolution — thin dbt view over the Spark output.
 
   Since ADR-010, edge construction and connected components run in the Spark
   job `spark/identity_resolution/identity_resolution_job.py`, which writes
   `silver.identity_resolution` (Iceberg). This view only adds the dbt
-  surrogate `identity_key`; all business rules (verified loyalty links as the
-  only merge edge, rep priority, confidence/method, customer_key formula)
-  live in `spark/identity_resolution/graph_logic.py`.
+  surrogate `identity_key`. The warehouse `customer_key` is read from the
+  Spark assignment; dbt does not recompute the versioned registry.
 
   Rows are customer_id and loyalty_id only. Devices are never identities;
   their signed-in intervals are in source('silver', 'device_session_associations').
