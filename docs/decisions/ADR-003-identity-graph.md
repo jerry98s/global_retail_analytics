@@ -47,11 +47,11 @@ before any fact table joins. Merging is deterministic and evidence-based:
 ## Implementation (engine revisited by ADR-010)
 
 Identity resolution is **graph-based connected components**. Since ADR-010
-the graph runs in a Spark GraphFrames batch job; dbt keeps a thin view over
+the graph runs in a Spark identity batch job; dbt keeps a thin view over
 its Iceberg output.
 
 ```
-spark/identity_resolution (GraphFrames connectedComponents)
+spark/identity_resolution (union-find)
   → silver.identity_resolution        one row per loyalty_id / customer_id
   → silver.identity_edges             verified loyalty links that merged
   → silver.loyalty_link_claims        every login naming a card (audit)
@@ -107,7 +107,7 @@ The original dbt implementation used a configurable N-hop SQL closure
 (default **6**) because true Union-Find is not native to Redshift SQL. That
 bound was a correctness ceiling — deeper chains silently failed to merge —
 and each extra hop cost a combinatorial join. ADR-010 moved the graph to
-Spark GraphFrames `connectedComponents` on the existing EMR cluster: no hop
+bounded union-find in the existing EMR Spark job: no hop
 bound, linear-ish scaling in edges. The rules (edge evidence, rep priority,
 confidence/method, customer_key formula) live in
 `spark/identity_resolution/graph_logic.py`.
@@ -148,7 +148,7 @@ A simple `JOIN ON loyalty_id` misses:
   are reprocessed
 - Customers who only ever browsed under pre-1.3 events are not merged with
   their loyalty card until they log in with a verified link
-- The Spark GraphFrames job is the most sensitive step in the DAG
+- The Spark identity job is the most sensitive step in the DAG
 - Any breach of identity_graph is a PDPA reportable incident
 - Retention policy: identity_graph records expire 2 years after last_seen_at
   (TTL enforcement still pending — see identity-resolution.md out-of-scope)

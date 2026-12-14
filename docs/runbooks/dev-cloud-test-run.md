@@ -124,7 +124,7 @@ aws s3 sync .local\cloud-loyalty "${Loyalty}" --exclude "manifest"
 aws s3 cp .local\cloud-loyalty\manifest "${Loyalty}manifest"
 ```
 
-## Step 6 — Bronze promotion and Spark GraphFrames identity
+## Step 6 — Bronze promotion and Spark identity
 
 ADR-011: first confirm both `bronze.*_records` tables have committed Iceberg
 snapshots from the raw Flink jobs. Spark rebuilds canonical `silver.*_events`,
@@ -134,7 +134,7 @@ Do not resume catalog, dbt or GE consumers on a failed or incomplete export.
 For existing deployments, use [the migration procedure](bronze-replay.md),
 including the source-incarnation setting and fresh initial raw-job state.
 
-POS and its loyalty extract must exist before this step. The command submits the real GraphFrames job
+POS and its loyalty extract must exist before this step. The command submits the real Spark identity job
 and blocks until the EMR step reaches `COMPLETED`; a failed or timed-out step
 returns a non-zero exit instead of allowing stale identity data downstream.
 

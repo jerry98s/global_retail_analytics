@@ -63,7 +63,7 @@ porting, inspect main's own files rather than assuming parity.
 | Python logic | Unit suite and Ruff | No deployed-service coverage |
 | Reference seeds / graph rules | Generator `--check` commands | Drift check, not runtime proof |
 | Canonical Bronze replay | Spark regression with `--iceberg` | No live Kafka/Flink capture proof |
-| Identity DataFrames | Real GraphFrames parity test in CI | Distinct from fixture generation |
+| Identity DataFrames | Real Spark identity parity test in CI | Distinct from fixture generation |
 | dbt SQL / WAP | Compile relevant live/pending selections; build/test in isolated target | Compile is not data validation |
 | Local quality | dbt tests (Gold) and local GE (Silver events) on prepared data | Fixtures do not prove the Iceberg bridge |
 | Cloud deployment | Authorized smoke/E2E using main's runbooks | Local success does not prove AWS wiring |
@@ -87,7 +87,7 @@ its exit code (`$LASTEXITCODE` immediately after native commands in PowerShell).
   This regression uses temporary fixtures, needs Java/Spark, and may download
   Maven packages. Docker is not required for this test; it is required for the
   normal local stack. Missing prerequisites mean blocked, not passed.
-- Identity: use the `spark-identity` job's GraphFrames command in CI.
+- Identity: use the `spark-identity` job's parity command in CI.
 - dbt: inspect `profiles.yml.example`, CI selectors and macro targets first.
   Use a disposable checkout/profile/database for materializing checks. Never
   overwrite an existing profile. In particular,

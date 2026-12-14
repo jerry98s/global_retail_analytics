@@ -52,7 +52,7 @@ model reads them.
 | Spark promotion of `bronze.clickstream_records` | `silver.clickstream_events` | `iceberg/consumer_current/clickstream_events/` |
 | Spark promotion of `bronze.inventory_records` | `silver.inventory_events` | `iceberg/consumer_current/inventory_events/` |
 | `inventory.events.v1` (Flink window) | `silver.inventory_hourly` | `iceberg/silver/inventory_hourly/data/` |
-| Spark GraphFrames job | `silver.identity_resolution`, `silver.identity_edges` | `iceberg/consumer_current/identity_*/` |
+| Spark identity job | `silver.identity_resolution`, `silver.identity_edges` | `iceberg/consumer_current/identity_*/` |
 
 Spark-written Silver tables also have a replace-only `consumer_current/{table}/`
 Parquet export. Spectrum reads that export, never the Iceberg `data/` folders.

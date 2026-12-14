@@ -70,8 +70,8 @@ spark-submit --master 'local[2]' --packages org.apache.iceberg:iceberg-spark-run
 
 The example assumes the job directory is the working directory; supply full
 paths otherwise. Use the same S3 filesystem and authentication configuration
-as the source deployment. A historical identity run also needs GraphFrames
-and the exact recorded extract file versions. Outputs go under the separate
+as the source deployment. A historical identity run also needs the matching code revision and the exact
+recorded extract file versions. Outputs go under the separate
 `historical_runs/run=<new-id>` directory. A missing or replaced input
 fails; the job never uses today's Kafka offsets for replay. `completed.json`
 records output versions and any original comparison, not a Gold receipt.

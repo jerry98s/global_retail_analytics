@@ -6,7 +6,7 @@ fixture-mode chain reads ``source('silver', 'identity_resolution')`` and
 instead of from the Spark job's output.
 
 The CSVs are *generated* from seeds/bronze/*.csv via graph_logic — the same
-rules the PySpark/GraphFrames job executes — so the fixtures cannot drift
+rules the Spark job executes — so the fixtures cannot drift
 from the engine without `--check` failing in CI.
 
 Usage:

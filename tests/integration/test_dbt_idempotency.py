@@ -18,7 +18,7 @@ sources):
 * ``marketing.dim_customer``
 * ``marketing.identity_graph``
 
-The edge/component builders retired in ADR-010 (Spark GraphFrames) are
+The edge/component builders retired in ADR-010 (Spark identity) are
 covered by ``tests/unit/test_spark_identity_resolution.py``.
 
 Other Gold marts (``fact_sales``, ``fact_inventory_snapshot``,

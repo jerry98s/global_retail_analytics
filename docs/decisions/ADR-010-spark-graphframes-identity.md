@@ -1,4 +1,4 @@
-# ADR-010: Spark GraphFrames for identity resolution
+# ADR-010: Spark identity resolution
 
 **Status:** Accepted
 **Date:** 2026-08-29
@@ -8,7 +8,24 @@ note and partially revisits ADR-006 (Spark deferral)
 
 ---
 
-## Context
+## Amendment: Bounded union-find (2026-12-13)
+
+Spark streams active edge pairs to the driver. Union-find retains state per
+linked identifier and uses path compression and union by size. A Spark left
+join assigns linked anchors and leaves standalone Spark vertices in their own
+components. The compute guard allows 500,000 distinct linked identifiers and
+64 MiB of UTF-8 identifier bytes. An overflow fails before identity publication.
+The guard bounds solver state. Spark partition size and process memory still
+matter in deployment.
+
+Each run rebuilds connectivity from its effective edges. Anchor ordering,
+deterministic warehouse keys, input pins, Silver schemas, and the dbt publication
+boundary carry through the engine change. Replay uses the retained inputs and
+matching deployment revision. Keep historical manifests and their digests.
+
+## Historical context and decision (2026-08-29)
+
+The following sections record the original migration from dbt to Spark.
 
 Identity resolution (ADR-003) was implemented as dbt SQL on Redshift:
 `int_identity_edges` → `int_identity_components` → `int_identity_resolution`.

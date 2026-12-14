@@ -1,6 +1,6 @@
 """
 Hourly Customer 360 refresh DAG.
-Runs Spark GraphFrames identity resolution (EMR) → WAP clone live→pending →
+Runs Spark identity resolution (EMR) → WAP clone live→pending →
 clickstream/POS staging → C360 intermediate → marketing marts (pending) →
 audits → WAP publish → C360 view refresh, on an hourly cadence
 (ADR-002 ~75min SLA).

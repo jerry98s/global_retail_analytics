@@ -2,7 +2,7 @@
 
 How raw identifiers become `customer_key` and flow into Customer 360.
 
-We use **graph-based connected components** (Spark GraphFrames — ADR-010)
+We use **graph-based connected components** (Spark and bounded union-find — ADR-010)
 over one kind of evidence: an account verified to a loyalty card. Devices
 never merge customers, and there is no probabilistic linking (ADR-003).
 
@@ -25,7 +25,7 @@ Inventory events carry **no** customer identifier.
 
 ```
 canonical clickstream (Iceberg) + POS loyalty IDs (Parquet)
-  → Spark GraphFrames job (spark/identity_resolution/)     [ADR-010]
+  → Spark identity job (spark/identity_resolution/)     [ADR-010]
       → silver.identity_resolution        (full overwrite per run)
       → silver.identity_edges             (verified loyalty links that merged)
       → silver.loyalty_link_claims        (every login naming a card, verified or not)
@@ -53,9 +53,9 @@ One edge per (loyalty, account) pair with `first_verified_at`,
 Unverified claims and events before envelope 1.3.0 create no edges; the
 claims audit table keeps every claim.
 
-## Connected components (Spark GraphFrames)
+## Connected components
 
-True connected components via GraphFrames `connectedComponents` — no hop
+True connected components via union-find — no hop
 bound. Every known identifier is a vertex, so accounts and cards without a
 verified link appear as singletons.
 
@@ -164,7 +164,7 @@ Nothing is inferred: loyalty membership and signing in are not consent.
 
 ```
 bronze.clickstream_events + bronze/pos_loyalty_ids
-  → Spark GraphFrames job → silver.identity_resolution (Iceberg)   [ADR-010]
+  → Spark identity job → silver.identity_resolution (Iceberg)   [ADR-010]
                            → consumer_current/identity_resolution (Parquet)
   → int_identity_resolution (thin view over the silver source)
   → int_session_reconstruction → fact_customer_session

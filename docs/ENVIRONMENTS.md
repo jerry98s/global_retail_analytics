@@ -92,7 +92,7 @@ uv sync --group dev
 .\scripts\local\run_local_stack.ps1 -Task flink      # before simulate (latest-offset)
 .\scripts\local\run_local_stack.ps1 -Task simulate
 .\scripts\local\run_local_stack.ps1 -Task pos-parquet
-.\scripts\local\run_local_stack.ps1 -Task spark      # GraphFrames identity (ADR-010); Docker profile spark
+.\scripts\local\run_local_stack.ps1 -Task spark      # Spark identity (ADR-010); Docker profile spark
 .\scripts\local\run_local_stack.ps1 -Task dbt        # -DbtSource iceberg (default)
 docker compose -f infra/docker/compose/docker-compose.yml -f infra/docker/compose/docker-compose.dashboard.yml up -d dashboard
 ```

@@ -224,7 +224,7 @@ committed Flink observations at or after the live cutoff. Finance publishes
 the fact and cutoff together. The next Spark run reconciles its starting
 frontier against that live control row. See [ADR-012](docs/decisions/ADR-012-inventory-lambda.md)
 and the [inventory contracts](docs/data-model/inventory.md).
-The Spark GraphFrames job (ADR-010) writes `silver.identity_resolution`,
+The Spark identity job (ADR-010) writes `silver.identity_resolution`,
 `silver.identity_edges`, `silver.loyalty_link_claims` and
 `silver.device_session_associations` hourly from bronze clickstream + POS.
 Only verified account-to-loyalty logins merge customers; devices never do
@@ -297,7 +297,7 @@ pipeline runs, freshness, and DQ history — same workgroup, not Glue. See ADR-0
 
 | Stream processing | Apache Flink on EMR | Stateful ops, exactly-once, watermarks |
 
-| Graph processing | Spark GraphFrames on EMR | True connected components for identity (ADR-010) |
+| Graph processing | Spark and bounded union-find on EMR | True connected components for identity (ADR-010) |
 
 | Table format | Apache Iceberg | Engine-agnostic, schema evolution, multi-consumer |
 

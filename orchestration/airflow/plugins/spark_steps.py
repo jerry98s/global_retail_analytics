@@ -27,7 +27,6 @@ log = logging.getLogger(__name__)
 # aws-msk-iam-auth (the version Flink uses) signs it into MSK with IAM.
 SPARK_PACKAGES = (
     "org.apache.iceberg:iceberg-spark-runtime-3.4_2.12:1.4.3,"
-    "graphframes:graphframes:0.8.3-spark3.4-s_2.12,"
     "org.apache.spark:spark-sql-kafka-0-10_2.12:3.4.1,"
     "software.amazon.msk:aws-msk-iam-auth:1.1.9"
 )
@@ -81,7 +80,7 @@ def spark_step(mode: str) -> dict:
         "--bronze-warehouse {{ var.value.bronze_iceberg_warehouse }} "
         "--silver-warehouse {{ var.value.silver_iceberg_warehouse }} "
         f"{identity}"
-        "--checkpoint-dir s3://{{ var.value.checkpoints_bucket }}/graphframes/ "
+        "--checkpoint-dir s3://{{ var.value.checkpoints_bucket }}/spark-identity/ "
         f"{kafka}"
     )
     return {

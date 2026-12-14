@@ -43,7 +43,7 @@ must preserve cross-batch deduplication and provide an explicit backfill path.
 ## Consumers and ownership
 
 Promotion runs before identity resolution in the existing Spark/marketing step.
-`--canonical-only` skips POS and GraphFrames for a standalone replay. dbt staging,
+`--canonical-only` skips POS and identity resolution for a standalone replay. dbt staging,
 GE and local dashboard clickstream read canonical Silver. Plain-Parquet
 `consumer_current/<name>/` exports write a new run directory and then
 atomically replace the `manifest` Spectrum reads, so each table switches from

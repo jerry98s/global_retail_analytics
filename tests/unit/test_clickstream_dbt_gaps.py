@@ -45,7 +45,7 @@ class TestClickstreamDbtGapFixes:
 
     def test_identity_graph_runs_in_spark(self) -> None:
         # ADR-010: edges + connected components moved to the Spark
-        # GraphFrames job; dbt keeps only the thin resolution view.
+        # Spark identity job; dbt keeps only the thin resolution view.
         intermediate = _DBT / "models/intermediate"
         assert not (intermediate / "int_identity_edges.sql").exists()
         assert not (intermediate / "int_identity_components.sql").exists()

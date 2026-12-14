@@ -18,7 +18,7 @@ operational procedures.
 
 A production-style retail data platform with three sources (POS batch,
 inventory stream, clickstream stream). Cloud path: Kafka/MSK → Flink → Iceberg
-→ Redshift/dbt → Airflow/MWAA, plus Spark GraphFrames identity resolution
+→ Redshift/dbt → Airflow/MWAA, plus Spark identity resolution
 (ADR-010), GE, Terraform, and Streamlit. Local path simulates the lake with
 Docker Kafka/Flink/Spark and DuckDB.
 
@@ -120,7 +120,7 @@ resume. See `docs/runbooks/bronze-replay.md`; preserve stable source incarnation
 across normal restarts and change it after Kafka topic/cluster recreation.
 
 - `spark/identity_resolution/identity_resolution_job.py` (PySpark +
-  GraphFrames) builds edges + connected components and writes
+  union-find) builds edges + connected components and writes
   `silver.identity_resolution` / `silver.identity_edges` /
   `silver.loyalty_link_claims` / `silver.device_session_associations`
   (Iceberg), plus `consumer_current/<name>/` exports for Spectrum: a new
@@ -135,7 +135,7 @@ across normal restarts and change it after Kafka topic/cluster recreation.
   pending the Glue cutover rehearsal. Flink 1.17 has no `CALL`.
 - `spark/identity_resolution/graph_logic.py` is the rules source of truth;
   `generate_fixture.py` regenerates the dbt seed fixture (CI `--check`).
-  CI also runs the real DataFrame/GraphFrames path via
+  CI also runs the real Spark identity path via
   `tests/integration/verify_spark_identity.py`.
 - dbt `int_identity_resolution` is a thin view over
   `source('silver', 'identity_resolution')`; the old SQL edge/component

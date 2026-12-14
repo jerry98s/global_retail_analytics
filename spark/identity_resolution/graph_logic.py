@@ -13,7 +13,7 @@ no verification evidence, so they never create edges.
 
 Two engines execute these rules:
 
-- ``identity_resolution_job.py`` — PySpark + GraphFrames on EMR (cloud) or
+- ``identity_resolution_job.py`` — PySpark and union-find on EMR (cloud) or
   local PySpark, writing ``silver.identity_resolution``,
   ``silver.identity_edges``, ``silver.loyalty_link_claims`` and
   ``silver.device_session_associations``.
@@ -227,6 +227,7 @@ def build_edges(claims: Iterable[LoyaltyClaim]) -> list[Edge]:
 class _UnionFind:
     def __init__(self, nodes: Iterable[str]) -> None:
         self._parent = {node: node for node in nodes}
+        self._size = dict.fromkeys(self._parent, 1)
 
     def find(self, node: str) -> str:
         root = node
@@ -238,8 +239,39 @@ class _UnionFind:
 
     def union(self, a: str, b: str) -> None:
         ra, rb = self.find(a), self.find(b)
-        if ra != rb:
-            self._parent[max(ra, rb)] = min(ra, rb)
+        if ra == rb:
+            return
+        if self._size[ra] < self._size[rb]:
+            ra, rb = rb, ra
+        self._parent[rb] = ra
+        self._size[ra] += self._size.pop(rb)
+
+
+def linked_component_representatives(
+    pairs: Iterable[tuple[str, str]], *, max_nodes: int = 500_000,
+    max_identifier_bytes: int = 64 * 1024 * 1024,
+) -> dict[str, str]:
+    """Stream active edges and return the canonical anchor of each linked ID."""
+    groups = _UnionFind(())
+    identifier_bytes = 0
+    for src, dst in pairs:
+        for node in (src, dst):
+            if node in groups._parent:
+                continue
+            identifier_bytes += len(node.encode("utf-8"))
+            if len(groups._parent) >= max_nodes or identifier_bytes > max_identifier_bytes:
+                raise ValueError("Active identity links exceed the driver capacity for component assignment")
+            groups._parent[node] = node
+            groups._size[node] = 1
+        groups.union(src, dst)
+
+    anchors: dict[str, str] = {}
+    for node in groups._parent:
+        root = groups.find(node)
+        anchor = anchors.get(root)
+        if anchor is None or node_sort_key(node) < node_sort_key(anchor):
+            anchors[root] = node
+    return {node: anchors[groups.find(node)] for node in groups._parent}
 
 
 def assign_resolution(nodes: Iterable[str], edges: Iterable[Edge]) -> list[ResolutionRow]:

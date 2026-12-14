@@ -1,7 +1,7 @@
 {{ config(materialized='view') }}
 
 /*
-  OneID identity resolution — thin dbt view over the Spark GraphFrames output.
+  OneID identity resolution — thin dbt view over the Spark identity output.
 
   Since ADR-010, edge construction and connected components run in the Spark
   job `spark/identity_resolution/identity_resolution_job.py`, which writes

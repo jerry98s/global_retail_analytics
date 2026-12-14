@@ -1,7 +1,7 @@
 """Unit tests for the Spark identity-resolution reference logic (ADR-003, ADR-010).
 
 ``graph_logic.py`` is the single source of truth for the identity graph
-rules; the PySpark/GraphFrames job mirrors it and the dbt seed fixtures are
+rules; the Spark job mirrors it and the dbt seed fixtures are
 generated from it. These tests run the scenarios encoded in
 ``seeds/bronze/clickstream_events.csv`` (verified link, two accounts on one
 card, shared tablet, unverified claim, remembered sign-in, ambiguous

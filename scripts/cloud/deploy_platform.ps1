@@ -131,7 +131,7 @@ function Submit-SparkIdentityResolution {
 
     # ADR-010: one-off batch submit for no-MWAA runs. With MWAA enabled the
     # marketing_hourly_customer_360_pipeline DAG owns hourly submission.
-    $packages = 'org.apache.iceberg:iceberg-spark-runtime-3.4_2.12:1.4.3,graphframes:graphframes:0.8.3-spark3.4-s_2.12'
+    $packages = 'org.apache.iceberg:iceberg-spark-runtime-3.4_2.12:1.4.3'
     $cmd = "aws s3 sync s3://$artifactsBucket/spark /opt/spark-identity " +
         "&& cd /opt/spark-identity/identity_resolution " +
         "&& spark-submit --master yarn --deploy-mode cluster --packages $packages " +
@@ -140,7 +140,7 @@ function Submit-SparkIdentityResolution {
         "--bronze-warehouse $bronzeWarehouse " +
         "--silver-warehouse $silverWarehouse " +
         "--pos-loyalty-path ${loyaltyPath} " +
-        "--checkpoint-dir s3://$checkpointsBucket/graphframes/"
+        "--checkpoint-dir s3://$checkpointsBucket/spark-identity/"
 
     Write-Host "==> Submitting step spark-identity-resolution" -ForegroundColor Cyan
     $stepId = Add-EmrStep $clusterId @{

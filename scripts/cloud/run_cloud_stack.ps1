@@ -26,7 +26,7 @@
   bootstrap  - bootstrap_redshift -IncludeSilver -IncludeMetadata
   deploy     - deploy_platform (MWAA sync + Flink submit)
   producers  - run_msk_producers -Stream <Stream> -DurationSeconds <n>
-  spark      - submit Spark GraphFrames identity step and wait for completion
+  spark      - submit Spark identity step and wait for completion
   verify     - deploy_platform -Action verify (post-deploy smoke checks)
   status     - deploy_platform -Action status
   all        - infrastructure + streaming smoke only (auto-approve)
@@ -119,7 +119,7 @@ function Invoke-Producers {
 }
 
 function Invoke-Spark {
-    Write-Stage "Spark GraphFrames identity resolution"
+    Write-Stage "Spark identity resolution"
     & $Deploy -Env $Env -Action spark
     Assert-Exit "deploy_platform spark"
 }

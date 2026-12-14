@@ -1,7 +1,7 @@
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![dbt Core](https://img.shields.io/badge/dbt-Core_1.11-FF694B?logo=dbt&logoColor=white)
 ![Apache Flink](https://img.shields.io/badge/Apache_Flink-1.17-E6526F?logo=apacheflink&logoColor=white)
-![Apache Spark](https://img.shields.io/badge/Apache_Spark-3.4_GraphFrames-E25A1C?logo=apachespark&logoColor=white)
+![Apache Spark](https://img.shields.io/badge/Apache_Spark-3.4-E25A1C?logo=apachespark&logoColor=white)
 ![Apache Iceberg](https://img.shields.io/badge/Apache_Iceberg-1.4.3-1F4E79)
 ![Terraform](https://img.shields.io/badge/Terraform-1.6%2B-7B42BC?logo=terraform&logoColor=white)
 [![ci](https://github.com/jerry98s/global_retail_analytics/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jerry98s/global_retail_analytics/actions/workflows/ci.yml)
@@ -20,7 +20,7 @@ The AWS version is fully coded in Terraform and validated in CI, but no
 completed cloud run is recorded yet. [What is and isn't proven](#what-is-not-proven-yet)
 is spelled out below.
 
-**Stack:** Kafka · Flink · Spark GraphFrames · Iceberg · Redshift · dbt · Airflow · Great
+**Stack:** Kafka · Flink · Spark · Iceberg · Redshift · dbt · Airflow · Great
 Expectations · Terraform · Streamlit
 
 | At a glance | |
@@ -30,7 +30,7 @@ Expectations · Terraform · Streamlit
 | Governance | Write-Audit-Publish: Gold is built in a staging copy, audited by dbt tests, then published in one transaction |
 | Orchestration | 6 Airflow DAGs, one owner per Gold table, SNS alerts and timeouts on every task |
 | Infrastructure | Terraform modules for S3, MSK, EMR, Redshift Serverless, MWAA, App Runner |
-| Testing | 388 unit tests, DuckDB integration tests, Spark GraphFrames parity test, Airflow DagBag load, 9 CI jobs |
+| Testing | 388 unit tests, DuckDB integration tests, Spark identity parity test, Airflow DagBag load, 9 CI jobs |
 | Documentation | 13 architecture decision records, 6 runbooks, dated evidence ledger |
 
 ## Verified end-to-end
@@ -139,7 +139,7 @@ or one latency target.
 | Lakehouse | Iceberg Bronze/Silver, partition contracts, compaction / snapshot expiry |
 | Analytics engineering | dbt staging → intermediate → finance/marketing marts |
 | Dimensional modelling | Kimball facts/dims; SCD Type 2 only on `dim_product` |
-| Identity / C360 | Spark GraphFrames connected components (ADR-010), public-device exclusion, consent gate |
+| Identity / C360 | Spark and bounded union-find (ADR-010), public-device exclusion, consent gate |
 | Data quality | JSON Schema contracts, dbt tests (Gold gate), Great Expectations (Silver events), pytest |
 | Orchestration | Six Airflow DAGs (batch, C360, Flink, SCD2, GE, Iceberg maintenance) |
 | Infrastructure | Terraform: S3, MSK, EMR, Redshift Serverless, MWAA, App Runner |
@@ -157,7 +157,7 @@ flowchart LR
   FLINK --> BRONZE
   FLINK --> SILVER["Iceberg Silver"]
   FLINK -. invalid .-> DLQ["DLQ topics"]
-  BRONZE --> SPARK["Spark GraphFrames identity"]
+  BRONZE --> SPARK["Spark identity"]
   SPARK --> SILVER
   BRONZE --> SPECTRUM["Redshift Spectrum"]
   SILVER --> DBT["dbt transformations"]
@@ -183,7 +183,7 @@ uv sync --group dev
 .\.venv\Scripts\python.exe -m ruff check ingestion streaming scripts quality orchestration spark tests
 ```
 
-CI also runs Terraform fmt/validate, a Spark GraphFrames parity smoke test
+CI also runs Terraform fmt/validate, a Spark identity parity smoke test
 (real `spark-submit` against the reference rules), the identity seed-fixture
 drift check, DuckDB identity-chain dbt + `verify_local_identity.py`, and
 compose config checks — see
@@ -245,7 +245,7 @@ DuckDB — no Redshift credentials required.
 |---|---|
 | `ingestion/` | Schemas, Kafka topics/producers, POS and POS returns Parquet generators |
 | `streaming/` | Flink jobs + YAML config |
-| `spark/` | GraphFrames identity-resolution job + deterministic reference rules |
+| `spark/` | Spark identity-resolution job + deterministic reference rules |
 | `transformation/` | dbt project + Redshift DDL / Spectrum / serving views |
 | `orchestration/` | Airflow DAGs + plugins |
 | `quality/` | Great Expectations Silver event contract checks |
@@ -271,7 +271,7 @@ DuckDB — no Redshift credentials required.
 | [ADR-007](./docs/decisions/ADR-007-inventory-kappa.md) | Inventory kappa path (superseded in part by ADR-012) |
 | [ADR-008](./docs/decisions/ADR-008-metadata-database.md) | Operational metadata DB |
 | [ADR-009](./docs/decisions/ADR-009-write-audit-publish.md) | Write-Audit-Publish for Gold |
-| [ADR-010](./docs/decisions/ADR-010-spark-graphframes-identity.md) | Spark GraphFrames for identity resolution |
+| [ADR-010](./docs/decisions/ADR-010-spark-graphframes-identity.md) | Spark identity resolution |
 | [ADR-010 amendment](./docs/decisions/ADR-010-amendment-pos-loyalty-extract.md) | Hourly identity reads the committed POS loyalty manifest |
 | [ADR-011](./docs/decisions/ADR-011-replayable-bronze.md) | Replayable raw Bronze, Spark canonical Silver |
 | [ADR-012](./docs/decisions/ADR-012-inventory-lambda.md) | Inventory lambda: Spark owns covered hours |
@@ -384,7 +384,7 @@ credentials, account IDs, or VPC IDs.
 | Topic | Where |
 |---|---|
 | Iceberg Parquet queries | [local-data-queries.md](./docs/runbooks/local-data-queries.md), notebook `01_data_walkthrough` (on `local-testing-version`) |
-| Spark identity (GraphFrames) | `.\scripts\local\run_local_stack.ps1 -Task spark` → Iceberg `silver.identity_resolution` + replace-only `consumer_current/` export for the DuckDB bridge |
+| Spark identity | `.\scripts\local\run_local_stack.ps1 -Task spark` → Iceberg `silver.identity_resolution` + replace-only `consumer_current/` export for the DuckDB bridge |
 | Identity scenarios (seeds) | `.\scripts\local\run_local_stack.ps1 -Task dbt -DbtSource seeds` then `python tests/integration/verify_local_identity.py` |
 | Flink ops | [flink-operations.md](./docs/runbooks/flink-operations.md) |
 | Evidence / benchmarks | [docs/evidence/README.md](./docs/evidence/README.md) |

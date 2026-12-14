@@ -1,4 +1,4 @@
-"""Execute the real PySpark/GraphFrames identity path on a tiny graph.
+"""Execute the real PySpark identity path on a tiny graph.
 
 This is intentionally a standalone spark-submit smoke test rather than a
 pytest unit test. It verifies that the DataFrame implementation matches the
@@ -128,22 +128,25 @@ def main() -> None:
             )
 
             # Consumers never glob an Iceberg table's data directory. Verify
-            # the manifest exposes exactly the latest run and old runs prune.
+            # the manifest exposes the latest run while replay artifacts persist.
             consumer_root = (Path(tmp) / "consumer-current").resolve().as_uri()
-            write_consumer_exports(resolution, edges, claims, associations, consumer_root)
+            write_consumer_exports(resolution, edges, claims, associations, consumer_root, run_id="identity-1")
             second = resolution.filter("identifier_value = 'L1001'")
             expected_count = second.count()
-            for _ in range(2):
-                write_consumer_exports(second, edges.limit(1), claims, associations, consumer_root)
+            for run_id in ("identity-2", "identity-3"):
+                write_consumer_exports(second, edges.limit(1), claims, associations, consumer_root, run_id=run_id)
             exported = read_current(spark, consumer_root, "identity_resolution")
             if exported.count() != expected_count or read_current(spark, consumer_root, "identity_edges").count() != 1:
                 raise SystemExit("consumer_current manifest exposed superseded run files")
             if exported.filter("identifier_value != 'L1001'").count() > 0:
                 raise SystemExit("consumer_current manifest did not expose the latest run")
-            runs = [p for p in (Path(tmp) / "consumer-current" / "identity_resolution").iterdir()
-                    if p.name.startswith("run=")]
-            if len(runs) != 2:
-                raise SystemExit(f"expected current + previous run kept, found {len(runs)}")
+            runs = {
+                path.name
+                for path in (Path(tmp) / "consumer-current" / "identity_resolution").iterdir()
+                if path.name.startswith("run=")
+            }
+            if runs != {"run=identity-1", "run=identity-2", "run=identity-3"}:
+                raise SystemExit(f"expected immutable identity runs, found {sorted(runs)}")
         finally:
             spark.stop()
 
@@ -167,7 +170,7 @@ def main() -> None:
     if failed:
         raise SystemExit(f"identity rules violated: {failed}")
 
-    print(f"PASS: Spark GraphFrames matches reference logic ({len(resolution_keys)} identifiers, "
+    print(f"PASS: Spark identity matches reference logic ({len(resolution_keys)} identifiers, "
           f"{len(actual[1])} edges, {len(actual[2])} claims, {len(actual[3])} associations).")
 
 

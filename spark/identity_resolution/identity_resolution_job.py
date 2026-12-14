@@ -1,8 +1,8 @@
-"""Spark + GraphFrames identity-resolution job (ADR-003, ADR-010).
+"""Spark identity-resolution job (ADR-003, ADR-010).
 
 Promotes raw Bronze into canonical Silver, then reads canonical clickstream
 (Iceberg) and POS loyalty IDs (Parquet), builds the identity graph, runs
-GraphFrames connected components, and writes:
+bounded union-find for linked components, and writes:
 
 - ``silver.identity_resolution`` — one row per customer_id / loyalty_id with
   customer_key / confidence / method (dbt reads this as a source;
@@ -19,7 +19,7 @@ files that manifest names. A POS date the manifest does not cover fails the
 run before any identity table is written.
 
 The business rules live in ``graph_logic.py`` and are shared with the dbt
-seed fixture generator — this job mirrors them in DataFrame/GraphFrames
+seed fixture generator; this job applies them in Spark
 operations.
 
 Modes: `hourly` (clickstream and identity),
@@ -31,12 +31,12 @@ Cloud (EMR, on `main`) — hourly from the marketing DAG, inventory from the
 warehouse DAG:
 
     spark-submit \
-      --packages org.apache.iceberg:iceberg-spark-runtime-3.4_2.12:1.4.3,graphframes:graphframes:0.8.3-spark3.4-s_2.12,org.apache.spark:spark-sql-kafka-0-10_2.12:3.4.1 \
+      --packages org.apache.iceberg:iceberg-spark-runtime-3.4_2.12:1.4.3,org.apache.spark:spark-sql-kafka-0-10_2.12:3.4.1 \
       identity_resolution_job.py --mode hourly \
       --bronze-warehouse s3://<bucket>-bronze/iceberg \
       --silver-warehouse s3://<bucket>-silver/iceberg \
       --pos-loyalty-path s3://<bucket>-bronze/iceberg/bronze/pos_loyalty_ids/ \
-      --checkpoint-dir s3://<bucket>-checkpoints/graphframes/
+      --checkpoint-dir s3://<bucket>-checkpoints/spark-identity/
 
 Local (laptop, local-testing-version stack):
 
@@ -133,6 +133,7 @@ try:  # package import in tests; script import under spark-submit
         METHOD_LOYALTY_MEMBER,
         PREFIX_CUSTOMER,
         PREFIX_LOYALTY,
+        linked_component_representatives,
     )
 except ImportError:  # pragma: no cover - spark-submit script mode
     from graph_logic import (
@@ -150,6 +151,7 @@ except ImportError:  # pragma: no cover - spark-submit script mode
         METHOD_LOYALTY_MEMBER,
         PREFIX_CUSTOMER,
         PREFIX_LOYALTY,
+        linked_component_representatives,
     )
 
 BRONZE_CATALOG = "iceberg_bronze"
@@ -161,7 +163,7 @@ ASSOCIATIONS_TABLE = f"{SILVER_CATALOG}.silver.device_session_associations"
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="GraphFrames identity resolution")
+    parser = argparse.ArgumentParser(description="Spark identity resolution")
     parser.add_argument('--mode', choices=('all', 'hourly', 'inventory'), default='all',
                         help='all: local full run. hourly: clickstream and identity. '
                              'inventory: daily canonical inventory and Kafka coverage')
@@ -211,8 +213,8 @@ def _parse_args() -> argparse.Namespace:
                         help="Iceberg Hadoop catalog warehouse for silver.identity_* output")
     parser.add_argument("--pos-loyalty-path",
                         help="Committed POS loyalty extract root (manifest plus run directories)")
-    parser.add_argument("--checkpoint-dir", default="/tmp/graphframes-checkpoints",
-                        help="GraphFrames checkpoint dir (S3 on EMR, local path otherwise)")
+    parser.add_argument("--checkpoint-dir", default="/tmp/spark-identity-checkpoints",
+                        help="Spark checkpoint dir (S3 on EMR, local path otherwise)")
     parser.add_argument(
         "--consumer-parquet-root",
         default=None,
@@ -230,7 +232,7 @@ def _parse_args() -> argparse.Namespace:
 
 def _build_session(args: argparse.Namespace) -> SparkSession:
     builder = (
-        SparkSession.builder.appName("identity-resolution-graphframes")
+        SparkSession.builder.appName("identity-resolution")
         .config(f"spark.sql.catalog.{BRONZE_CATALOG}", "org.apache.iceberg.spark.SparkCatalog")
         .config(f"spark.sql.catalog.{BRONZE_CATALOG}.warehouse", args.bronze_warehouse)
         .config(f"spark.sql.catalog.{SILVER_CATALOG}", "org.apache.iceberg.spark.SparkCatalog")
@@ -406,30 +408,23 @@ def _customer_key(node: Column) -> Column:
 
 
 def assign_resolution(spark: SparkSession, vertices: DataFrame, edges: DataFrame) -> DataFrame:
-    """GraphFrames connected components + confidence/method assignment.
-
-    Mirrors graph_logic.assign_resolution: component representative is the
-    min node by priority (loyalty < customer), customer_key is the
-    deterministic md5 formula shared with dbt's generate_customer_key.
-    """
-    from graphframes import GraphFrame
-
-    graph = GraphFrame(vertices.select(F.col("node").alias("id")), edges.select("src", "dst"))
-    components = graph.connectedComponents().withColumnRenamed("id", "node")
-
-    sort_keyed = components.withColumn(
-        "sort_key",
-        F.when(F.col("node").startswith(PREFIX_LOYALTY), F.concat(F.lit("1:"), F.col("node")))
-        .when(F.col("node").startswith(PREFIX_CUSTOMER), F.concat(F.lit("2:"), F.col("node")))
-        .otherwise(F.concat(F.lit("9:"), F.col("node"))),
-    )
-    reps = sort_keyed.groupBy("component").agg(F.min("sort_key").alias("rep_sort_key"))
+    """Resolve active links locally and join component membership to Spark vertices."""
+    pairs = ((row.src, row.dst) for row in edges.select("src", "dst").toLocalIterator())
+    anchors = linked_component_representatives(pairs)
+    if anchors:
+        linked = spark.createDataFrame(
+            list(anchors.items()), "node string, component_rep_node string"
+        )
+        members = vertices.join(linked, "node", "left").withColumn(
+            "component_rep_node", F.coalesce("component_rep_node", "node")
+        )
+    else:
+        members = vertices.withColumn("component_rep_node", F.col("node"))
     resolved = (
-        sort_keyed.join(reps, "component")
-        .withColumn("component_rep_node", F.expr("substring(rep_sort_key, 3)"))
+        members
         .withColumn(
             "component_rep_type",
-            F.when(F.col("rep_sort_key").startswith("1:"), F.lit("loyalty_id"))
+            F.when(F.col("component_rep_node").startswith(PREFIX_LOYALTY), F.lit("loyalty_id"))
             .otherwise(F.lit("customer_id")),
         )
         .withColumn(

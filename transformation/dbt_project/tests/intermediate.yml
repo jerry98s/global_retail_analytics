@@ -3,7 +3,7 @@ version: 2
 models:
   # int_identity_edges / int_identity_components were retired in ADR-010 —
   # edge construction and connected components now run in the Spark
-  # GraphFrames job (spark/identity_resolution/), covered by
+  # Spark identity job (spark/identity_resolution/), covered by
   # tests/unit/test_spark_identity_resolution.py.
   - name: int_identity_shared_devices
     columns:

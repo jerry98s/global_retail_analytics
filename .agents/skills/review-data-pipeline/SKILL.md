@@ -27,7 +27,7 @@ unreviewed paths. A review request does not authorize fixes, commits or deployme
 |---|---|
 | Bronze / canonical Silver | ADR-011 and `docs/runbooks/bronze-replay.md`: retained bytes/coordinates, source incarnation, snapshot reads, deterministic winners, quarantine/duplicates and count conservation |
 | Replay consumers | Replacement exports, stale-file exclusion, reader/writer coordination, downstream rebuild limits |
-| Identity | ADR-010, graph rules, fixture parity and actual DataFrame/GraphFrames tests |
+| Identity | ADR-010, graph rules, fixture parity and actual Spark identity tests |
 | Gold / orchestration | ADR-009, pending/live references, owning DAG, audits before publish, incremental and SCD2 preservation |
 | Cloud port | Main's own packaging/configuration, helper dependencies and source locations; intentional local-only wiring stays local |
 
