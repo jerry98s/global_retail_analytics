@@ -55,8 +55,8 @@ logic when the user asks.
 
 ### Offline checks and local demo
 
-Run the unit suite from this checkout after `uv sync --group dev`. For the full
-Docker/Flink/Spark/DuckDB demo, open the `local-testing-version` worktree and
+For `main`, follow the [offline setup](docs/ENVIRONMENTS.md#offline-checks-main).
+For the full Docker/Flink/Spark/DuckDB demo, open `local-testing-version` and
 follow its `AGENTS.md`. The local script on `main` does not expose the demo
 branch's `pos-parquet`, `spark`, or `-DbtSource` options.
 

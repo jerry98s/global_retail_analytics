@@ -17,7 +17,7 @@ Redshift cap and the $50 AWS Budget (bootstrap stack) are the safety nets.
 |---|---|
 | AWS CLI configured with admin-ish permissions | `aws sts get-caller-identity` |
 | Terraform >= 1.6 | `terraform version` |
-| Project venv | `uv sync --group dev` |
+| Project venv (POS and bootstrap scripts) | `uv venv --python 3.11` then `uv pip install --python .venv\Scripts\python.exe "pyarrow>=15,<23" boto3 structlog` |
 | Cloud CLI venv | `uv venv .venv-cloud --python 3.11` then `uv pip install --python .venv-cloud\Scripts\python.exe dbt-redshift==1.8.1 redshift-connector==2.1.4 great-expectations==0.18.21` |
 | On `main` branch, clean tree | `git status` |
 | EMR default roles exist in the account | `aws iam get-role --role-name EMR_DefaultRole` and `EMR_EC2_DefaultRole` (create via `aws emr create-default-roles` if missing) |
@@ -97,7 +97,7 @@ enough to prove the path. Give Flink a few minutes to checkpoint into Iceberg.
 
 ```powershell
 $env:POS_BRONZE_S3_PATH = "<pos_bronze_s3_path from terraform output>"
-.\.venv\Scripts\python.exe ingestion/batch/generate_pos_parquet.py --transaction-count 1000
+.\.venv\Scripts\python.exe -m ingestion.batch.generate_pos_parquet --transaction-count 1000
 ```
 
 Returns (ADR-015) are derived from the POS lines in the generator's lookback,
