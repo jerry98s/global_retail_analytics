@@ -115,7 +115,9 @@ from catalog_dependency import (
     catalog_logical_date,
     catalog_publish_check_task,
 )
-from dbt_selectors import WAREHOUSE_LIVE_MODELS, WAREHOUSE_SOURCE_TESTS, select
+from dbt_selectors import WAREHOUSE_LIVE_MODELS, select
+from dbt_selectors import WAREHOUSE_MART_SELECT as OWNED_SELECT
+from dbt_selectors import WAREHOUSE_TEST_SELECT as TEST_SELECT
 from inventory_frontier import promote_published_frontier_task
 from pos_restatement import AIRFLOW_MACROS as POS_RESTATEMENT_MACROS
 from spark_steps import AIRFLOW_MACROS as SPARK_MACROS
@@ -148,23 +150,11 @@ from metadata_airflow import (
     on_dag_success,
 )
 
-# Models this DAG owns end-to-end (clone -> build -> audit -> publish).
-# marts.marketing and sessions_daily_platform belong to the hourly marketing DAG;
-# dim_product belongs to catalog_daily_product_scd2_refresh.
-OWNED_SELECT = (
-    "marts.finance sales_daily_store inventory_daily_product_store "
-    "inventory_position_daily inventory_publication"
-)
-
 # Empty unless the inventory Spark step did not finish this run.
 INVENTORY_HOLD = (
     "{{ inventory_hold_exclude(ti.xcom_pull(task_ids='" + INVENTORY_OUTCOME_TASK_ID + "')) }}"
 )
 INVENTORY_OUTCOME = "{{ ti.xcom_pull(task_ids='" + INVENTORY_OUTCOME_TASK_ID + "') }}"
-
-# Audits must cover exactly what this DAG built. A bare `dbt test` would also run
-# marketing suites whose pending tables this DAG never clones.
-TEST_SELECT = select(WAREHOUSE_LIVE_MODELS, OWNED_SELECT, WAREHOUSE_SOURCE_TESTS)
 
 # Same set as "schema.table" strings, for the reconciliation audit.
 # Derived from the publish list so the two can never drift apart.

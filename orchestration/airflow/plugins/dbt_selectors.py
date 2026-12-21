@@ -1,4 +1,4 @@
-"""dbt selections per owning DAG for the live staging/intermediate layer.
+"""dbt selections per owning DAG for live models and pending marts.
 
 Staging and intermediate models are not WAP-routed: they build in place. Each
 model has exactly one building DAG, so two schedules never rebuild the same
@@ -41,6 +41,11 @@ CATALOG_LIVE_MODELS: tuple[str, ...] = (
     "int_product_catalog",
 )
 
+WAREHOUSE_MART_SELECT = (
+    "marts.finance sales_daily_store inventory_daily_product_store "
+    "inventory_position_daily inventory_publication"
+)
+
 # Marketing-owned marts. summary models here are built from one marketing Gold
 # table each; dim_product stays with the catalog DAG.
 MARKETING_MART_SELECT = (
@@ -56,15 +61,13 @@ def select(*groups: tuple[str, ...] | str) -> str:
     return " ".join(parts)
 
 
+# Include the source-only checks in the finance audit, not the model build.
+WAREHOUSE_TEST_SELECT = select(WAREHOUSE_LIVE_MODELS, WAREHOUSE_MART_SELECT, WAREHOUSE_SOURCE_TESTS)
+
 # Pending selections for one owning DAG. Marketing excludes dim_product.
 QUALITY_SELECTIONS: dict[str, dict[str, object]] = {
     "finance": {
-        "select": select(
-            WAREHOUSE_LIVE_MODELS,
-            "marts.finance sales_daily_store inventory_daily_product_store "
-            "inventory_position_daily inventory_publication",
-            WAREHOUSE_SOURCE_TESTS,
-        ),
+        "select": WAREHOUSE_TEST_SELECT,
         "exclude": [],
     },
     "marketing": {
