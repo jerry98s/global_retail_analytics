@@ -46,7 +46,9 @@ Gold marts are clone → write → audit → publish. A failing audit leaves liv
 - `doc_md`, `catchup=False`, retries, `execution_timeout`, and
   `on_failure_callback: notify_task_failure` (SNS via the `alert_topic_arn`
   Variable). MWAA has no SMTP: never use `email_on_failure`. CI loads the
-  DagBag (`tests/integration/verify_dagbag.py`) and fails a task without both.
+  DagBag (`tests/integration/verify_dagbag.py`) and checks timeout and alert
+  coverage. `wait_for_catalog_publish` delegates to the downstream `ALL_DONE`
+  warning task so a late catalog warns once without blocking finance.
 - Infra endpoints via Airflow Variables — no hardcoded ARNs/passwords/endpoints.
 - Never template a secret into a command: Jinja renders `{{ var.value.* }}` into
   the stored command, the Rendered Template tab, and task logs. dbt tasks use
