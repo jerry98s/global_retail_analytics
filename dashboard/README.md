@@ -18,14 +18,6 @@ metadata database (`RS_METADATA_DATABASE`, default `metadata`). Set
 `METADATA_DUCKDB_PATH` to read those two tables from a local metadata file
 instead.
 
-Customer 360 has four sections. Session analytics and customer segments read
-`summary.consent_identity_daily` and `summary.customer_segments`. Consent counts
-shared devices from `intermediate.int_identity_shared_devices`. Pipeline
-reliability reads `meta.pipeline_signal` and `meta.table_freshness` in the
-metadata database (`RS_METADATA_DATABASE`, default `metadata`). Set
-`METADATA_DUCKDB_PATH` to read those two tables from a local metadata file
-instead.
-
 ## Run locally
 
 ### Against the local Iceberg volume (Docker)
@@ -37,8 +29,10 @@ docker compose -f infra/docker/compose/docker-compose.yml -f infra/docker/compos
 # open http://localhost:8501
 ```
 
-This mounts the shared `flink-iceberg` volume read-only, so the dashboard reads
-the same Parquet the Flink jobs commit.
+This mounts the `flink-iceberg` volume read-only. This direct Parquet preview
+does not select files by Iceberg snapshot and is not the reconciled stock
+position. For the verified local pipeline, use the DuckDB path on
+`local-testing-version`.
 
 ### Against Redshift (from your machine)
 

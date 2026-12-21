@@ -163,19 +163,9 @@ def redshift_healthcheck() -> Optional[str]:
         return str(exc)
 
 
-# Row-level Gold/serving queries that are not metrics. Metric queries live in
+# Gold and serving queries that are not metrics. Metric queries live in
 # semantic_queries.py. The UI wraps calls in try/except so a missing table (dbt
 # not yet run) degrades to an informational message rather than a crash.
-CUSTOMER_360 = """
-    SELECT customer_key,
-           loyalty_tier,
-           rfm_segment,
-           churn_risk_score,
-           total_lifetime_value
-    FROM serving.customer_360_serving
-    LIMIT 500
-"""
-
 SESSION_ATTRIBUTION = """
     SELECT attribution_status,
            SUM(session_count) AS session_count,
