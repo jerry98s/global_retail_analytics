@@ -58,11 +58,11 @@ def _publication(
     connection: duckdb.DuckDBPyConnection, domain: str, *, attached: bool = False
 ) -> Publication | None:
     table = "live.audit.publication" if attached else "audit.publication"
-    row = connection.execute(
+    rows = connection.execute(
         f"SELECT version, cutoff, run_id, manifest_digest, finance_run_id FROM {table} WHERE domain = ?",
         [domain],
-    ).fetchone()
-    return Publication(*row) if row else None
+    ).fetchall()
+    return Publication(*rows[0]) if rows else None
 
 
 @contextmanager

@@ -3,6 +3,8 @@
 import json
 import shutil
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -57,6 +59,14 @@ class PipelineTest(unittest.TestCase):
             select store_id, min(closing_qty), max(closing_qty), count(*)
             from published.inventory_daily group by store_id order by store_id
         """), [("S01", 114, 114, 10), ("S02", 45, 45, 10)])
+
+    def test_cli_reports_all_domains_and_finance_audit(self) -> None:
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(pipeline.main(["--root", str(self.root), "report"]), 0)
+            self.assertEqual(pipeline.main(["--root", str(self.root), "reconcile"]), 0)
+        for heading in ("Reconciled finance", "Closing stock", "Customer activity", "Finance reconciliation"):
+            self.assertIn(heading, output.getvalue())
 
     def test_late_sale_return_movement_and_consent_are_repeatable(self) -> None:
         for domain in pipeline.OUTPUTS:
