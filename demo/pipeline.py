@@ -256,7 +256,7 @@ def run_domain(root: Path, domain: str, version: int) -> str:
 
 def _show(connection: duckdb.DuckDBPyConnection, title: str, query: str, params: list | None = None) -> None:
     print(f"\n{title}")
-    connection.sql(query, params=params).show()
+    connection.sql(query, params=params).show(max_width=140)
 
 
 def report(root: Path, *, reconcile: bool = False) -> None:
