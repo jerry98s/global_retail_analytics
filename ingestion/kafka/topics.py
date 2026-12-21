@@ -13,10 +13,9 @@ Used by:
   * This module's `create_topics()` — builds the `NewTopic` list from the
     constants and runs against the local Kafka cluster
 
-Cloud MSK topics are provisioned by `infra/terraform/modules/kafka/main.tf`;
-that module's `topic_names` local must match `tuple(PARTITIONS_BY_TOPIC)`
-exactly — `tests/unit/test_topics.py` guards the Python side, and Terraform
-`plan` will show drift on the cloud side.
+The cloud topic catalog in `infra/terraform/modules/kafka/main.tf` omits
+the legacy local POS topic. POS lands as Parquet; keep the local bootstrap
+entry for compatibility, not as a source to produce or consume.
 """
 
 from __future__ import annotations
@@ -42,7 +41,7 @@ TOPIC_DLQ_CLICKSTREAM_BUSINESS = "dlq.clickstream.business_violations"
 TOPIC_DLQ_INVENTORY_SCHEMA = "dlq.inventory.schema_violations"
 
 # --- Partition counts (source of truth for tests + Terraform) -------------- #
-# Keys must stay in sync with `infra/terraform/modules/kafka/main.tf:topic_names`.
+# Match the MSK topic catalog apart from the legacy local POS topic.
 PARTITIONS_BY_TOPIC: dict[str, int] = {
     TOPIC_INVENTORY: 12,
     TOPIC_CLICKSTREAM: 24,
