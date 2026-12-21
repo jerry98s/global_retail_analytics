@@ -118,6 +118,24 @@ class PipelineTest(unittest.TestCase):
             ("finance", 2), ("inventory", 2), ("marketing", 1),
         ])
 
+    def test_finance_business_rules_still_apply_when_controls_balance(self) -> None:
+        rows = fixture_rows("finance", 2)
+        corrected = rows["sales"][-1]
+        rows["sales"][-1] = corrected[:10] + (10_000, False)
+        rows["finance_controls"][0] = ("2026-12-01", "S01", "MYR", 1, 0, 9500, 10_000, 0)
+        self.replace_unreleased_delivery("finance", rows, CUTOFFS[2])
+        with self.assertRaisesRegex(DeliveryError, "sales_revisions"):
+            pipeline.run_domain(self.root, "finance", 2)
+
+        rows = fixture_rows("finance", 2)
+        returned = rows["returns"][0]
+        rows["returns"][0] = returned[:7] + ("TWD", 2000)
+        rows["finance_controls"][-1] = ("2026-12-31", "S01", "TWD", 0, 1, 0, 0, 2000)
+        self.replace_unreleased_delivery("finance", rows, CUTOFFS[2])
+        with self.assertRaisesRegex(DeliveryError, "return_sale_coverage"):
+            pipeline.run_domain(self.root, "finance", 2)
+        self.assertEqual(self.query("select version from audit.publication where domain = 'finance'"), [(1,)])
+
     def test_incomplete_or_conflicting_inventory_is_rejected(self) -> None:
         manifest_path = self.root / "bronze/inventory/v2/manifest.json"
         manifest = json.loads(manifest_path.read_text())
