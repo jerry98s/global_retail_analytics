@@ -1,0 +1,26 @@
+version: 2
+
+sources:
+  - name: finance_bronze
+    schema: bronze
+    tables:
+      - name: sales
+      - name: returns
+      - name: product_history
+      - name: finance_controls
+
+  - name: inventory_bronze
+    schema: bronze
+    tables:
+      - name: opening_balances
+      - name: inventory_events
+
+  - name: marketing_bronze
+    schema: bronze
+    tables:
+      - name: customers
+      - name: account_links
+      - name: sessions
+      - name: consent_events
+      - name: customer_purchases
+        description: Nonvoid sale lines from previously published finance, loaded by the publisher.
