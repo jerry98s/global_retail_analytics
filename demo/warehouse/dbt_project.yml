@@ -1,0 +1,27 @@
+name: retail_demo
+version: '1.0.0'
+config-version: 2
+profile: retail_demo
+
+model-paths: [models]
+test-paths: [tests]
+macro-paths: [macros]
+
+models:
+  retail_demo:
+    +materialized: table
+    finance:
+      +tags: [finance]
+    inventory:
+      +tags: [inventory]
+    marketing:
+      +tags: [marketing]
+
+data_tests:
+  retail_demo:
+    finance:
+      +tags: [finance]
+    inventory:
+      +tags: [inventory]
+    marketing:
+      +tags: [marketing]

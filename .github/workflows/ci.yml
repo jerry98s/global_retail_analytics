@@ -10,6 +10,22 @@ permissions:
   contents: read
 
 jobs:
+  retail-v2-demo:
+    name: Retail V2 demo (dbt + DuckDB)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install only demo dependencies
+        run: make setup
+
+      - name: Exercise fixture builds, corrections and publication failures
+        run: make test
+
   terraform:
     name: terraform fmt + validate
     runs-on: ubuntu-latest
@@ -58,11 +74,11 @@ jobs:
         run: pip install ruff==0.6.9
 
       - name: ruff check
-        run: ruff check ingestion streaming scripts quality orchestration spark tests
+        run: ruff check ingestion streaming scripts quality orchestration spark tests demo
 
       - name: compile-all (syntax errors fail fast)
         run: |
-          python -m compileall -q ingestion streaming scripts quality orchestration spark
+          python -m compileall -q ingestion streaming scripts quality orchestration spark demo
 
   spark-identity:
     name: Spark identity parity

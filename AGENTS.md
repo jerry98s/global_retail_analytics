@@ -14,6 +14,12 @@ Use `ARCHITECTURE.md`, `docs/ENVIRONMENTS.md`, `docs/data-model/`, and
 `docs/decisions/ADR-*.md` for design decisions. Use `docs/runbooks/` for
 operational procedures.
 
+The default walkthrough on `main` is the isolated batch-first V2 demo:
+`make setup`, `make generate`, `make run`, `make report`, `make test`.
+Its contracts live under `docs/v2/`, its code under `demo/`, and its runtime
+data under `.local/`. V2 is a synthetic DuckDB baseline, not a cutover of
+the AWS or Docker streaming paths described below.
+
 ## What This Repo Is
 
 A production-style retail data platform with three sources (POS batch,
@@ -26,7 +32,7 @@ Docker Kafka/Flink/Spark and DuckDB.
 
 | Branch | Use for |
 |---|---|
-| **`main`** | Fully cloud-deployed platform (dev/prod AWS). |
+| **`main`** | V2 daily demo and the retained V1 AWS implementation. |
 | **`local-testing-version`** | Local Docker/Flink/DuckDB testing and demos. |
 
 Do **not** merge local-only compose bind-mounts, short Flink windows, or
