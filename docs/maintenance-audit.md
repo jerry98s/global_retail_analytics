@@ -105,6 +105,30 @@ references in both Git trees; only `main` is changed here.
 | [Dashboard](../dashboard/data.py) | Unreferenced C360 query constant and duplicated usage text. | Remove orphan query, deduplicate docs and clarify limits of the local preview. | Low: active SQL and dbt serving objects unchanged. |
 | [README](../README.md), [architecture](../ARCHITECTURE.md) and [setup](ENVIRONMENTS.md) | Repeated lineage and drifted setup examples. | Use a short entry point and authoritative references; correct Bronze/Glue/loyalty lineage and branch-specific environments. | Low: retained ADRs, runbooks and historical evidence. |
 
+## Verification
+
+Baseline checks used a detached checkout of `0d6db0d`. The comparison used
+the maintenance branch at `63c680c`; later audit and layer-guide edits are
+documentation only. Checks ran from each repo root unless noted.
+
+| Check | Result |
+|---|---|
+| `python -m pytest tests/unit -q` with CI dependencies on Python 3.11 | Baseline: 690 passed. Cleanup: 691 passed, 0 failed or skipped. Both exit 0. |
+| `python scripts/cloud/build_mwaa_plugins.py` and `python tests/integration/verify_dagbag.py orchestration/airflow/dags`, with extracted plugins and real Airflow 2.8.1 | Baseline verifier exit 1: the catalog sensor intentionally delegates its alert. Cleanup exit 0: 6 DAGs and 65 tasks. Schedules, commands, dependencies, task retries/timeouts and alert callback names matched. |
+| `dbt deps`, `dbt compile --select path:models`, pending finance/catalog and pending marketing compiles, and `dbt ls` against the shared finance audit selector (`--profiles-dir . --target local`, project directory in the isolated checkout) | All exit 0. No dbt files changed; the finance selection resolves and emits the same task command. |
+| `python -m pytest tests/integration/test_dbt_idempotency.py -q -m integration_duckdb` in the detached checkout with a disposable dbt profile/database | 1 passed, exit 0. This verifies the unchanged dbt project on DuckDB, not Redshift publication. |
+| `python -m ingestion.batch.generate_pos_parquet --date 2026-11-21 --transaction-count 250` and `python -m ingestion.batch.generate_pos_returns_parquet --date 2026-11-24` with isolated output paths | Exit 0; PyArrow comparison matched values and schema for 733 sales lines and one return. |
+| Flink `capture_statements` for both streams and dashboard constants | Equality checks exit 0. Raw Bronze SQL and provisional inventory override matched; every remaining named dashboard SQL query matched. |
+| Ruff, `python -m compileall`, `bash -n streaming/bin/submit_flink_job.sh`, `git diff --check`, relative Markdown links and retirement reference search | All passed. Identity and product seed `--check` commands also passed (two fixtures and two seeds). |
+
+One module was deleted and the duplicated finance build/audit selection was
+consolidated. No dependencies, published relations, business transformations,
+jobs or tasks were removed. Code, configuration and tests shrank by 111 lines
+net. No runtime or resource improvement was measured. No Docker end-to-end loop,
+live Kafka/Flink, standalone Spark replay, MWAA scheduling or AWS/Redshift
+deployment was run in this checkout. GitHub CI runs the standalone Spark and
+other offline integration checks independently.
+
 ## Remaining work, in order
 
 | Priority | Component | Problem and recommendation | Benefit | Technical effort |
