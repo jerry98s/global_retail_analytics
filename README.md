@@ -55,6 +55,7 @@ run `python -m demo.pipeline generate`, `python -m demo.pipeline run` and
 4. [Physical execution and migration gates](docs/v2/architecture.md)
 
 This is the warehouse-first baseline on synthetic data. It does not claim
-AWS performance, V1 data parity, or live marketing eligibility. The original
+AWS performance, V1 data parity, or live marketing eligibility. See
+[local verification results](docs/v2/evidence.md). The original
 streaming platform, cloud setup and evidence are preserved in the
 [V1 archive](README-v1.md) and [pinned baseline](docs/v2/baseline.md).

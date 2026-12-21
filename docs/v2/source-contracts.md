@@ -12,7 +12,7 @@ alone do not prove the source sent everything.
 
 | Domain | Input files | Key and correction behavior |
 |---|---|---|
-| Finance | `sales`, `returns`, `product_history`, `finance_controls` | Sale: store + transaction + line. Return: store + return ID + line, carrying original transaction and line. Highest revision wins; exact duplicate deliveries collapse, conflicting payloads for a revision fail. Products use non-overlapping half-open effective dates. POS independently supplies count and amount controls per date/store/currency. |
+| Finance | `sales`, `returns`, `product_history`, `finance_controls` | Sale: store + transaction + line. Return: store + return ID + line, carrying original transaction and line, in the same currency. Highest revision wins; exact duplicate deliveries collapse, conflicting payloads for a revision fail. Products use non-overlapping half-open effective dates. POS independently supplies count and amount controls per date/store/currency. |
 | Inventory | `opening_balances`, `inventory_events` | One opening baseline per store/product, immediately before its opening business date. One canonical movement per event ID, using the same revision rules as POS. Preserve signed receipt/sale/damage/return/adjustment amounts. A late revision keeps its original business date or corrects that date explicitly. |
 | Marketing | `customers`, `account_links`, `sessions`, `consent_events` | Durable customer ID; verified account mappings with half-open effective dates; sessions are delivered with IDs (not synthesized from device IDs). A session revision follows the rules above. Latest consent event at or before the cutoff wins; conflicting decisions at the same instant fail. |
 
