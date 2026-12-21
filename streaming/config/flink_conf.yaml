@@ -40,11 +40,8 @@ clickstream_parallelism: ${CLICKSTREAM_PARALLELISM:-1}
 # (clickstream bronze, inventory bronze, inventory snapshot) run side-by-side.
 # Cloud (EMR) ignores these — parallelism comes from core instance group.
 #
-# Watermark delays (P3.2 asymmetry — see docs/runbooks/dw-checklist-audit.md):
-# Raw Bronze has NO event-time watermark. The legacy bronze setting below is
-# unused, retained for old deployment configurations. Only the live inventory
-# aggregate uses a watermark; replay of canonical events has no lateness cutoff.
-inventory_bronze_watermark_delay_seconds: ${INVENTORY_BRONZE_WATERMARK_DELAY_SECONDS:-30}
+# Only provisional inventory uses an event-time watermark. Raw Bronze and
+# canonical replay do not discard late deliveries.
 inventory_silver_watermark_delay_seconds: ${INVENTORY_SILVER_WATERMARK_DELAY_SECONDS:-60}
 iceberg_catalog_name:    iceberg_catalog
 iceberg_catalog_type:    hadoop

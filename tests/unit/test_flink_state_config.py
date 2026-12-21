@@ -315,14 +315,6 @@ class TestFlinkConfPerTopicParallelism:
             "partition count (24)."
         )
 
-    def test_inventory_watermark_keys_present(self) -> None:
-        cfg = _config.load_simple_yaml(_CONFIG / "flink_conf.yaml")
-        assert "inventory_bronze_watermark_delay_seconds" in cfg
-        assert "inventory_silver_watermark_delay_seconds" in cfg
-        assert int(cfg["inventory_bronze_watermark_delay_seconds"]) == 30
-        assert int(cfg["inventory_silver_watermark_delay_seconds"]) == 60
-
-
 class TestResolveParallelism:
     def test_prefers_topic_key(self) -> None:
         assert _config.resolve_parallelism(
@@ -354,11 +346,11 @@ class TestWatermarkIntervalSql:
     def test_builds_interval_literal(self) -> None:
         assert (
             _config.watermark_interval_sql(
-                {"inventory_bronze_watermark_delay_seconds": 30},
-                "inventory_bronze_watermark_delay_seconds",
-                30,
+                {"inventory_silver_watermark_delay_seconds": 45},
+                "inventory_silver_watermark_delay_seconds",
+                60,
             )
-            == "INTERVAL '30' SECOND"
+            == "INTERVAL '45' SECOND"
         )
 
     def test_uses_default_when_missing(self) -> None:
@@ -371,11 +363,14 @@ class TestWatermarkIntervalSql:
         with pytest.raises(ValueError):
             _config.watermark_interval_sql({"k": -1}, "k", 30)
 
-    def test_inventory_jobs_use_watermark_helper(self) -> None:
-        for job_file, key in [
-            ("inventory_silver_job.py", "inventory_silver_watermark_delay_seconds"),
-        ]:
-            src = _read(_FLINK_JOBS / job_file)
-            assert "watermark_interval_sql" in src
-            assert key in src
+    def test_provisional_inventory_uses_configured_watermark(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        key = "inventory_silver_watermark_delay_seconds"
+        monkeypatch.delenv("INVENTORY_SILVER_WATERMARK_DELAY_SECONDS", raising=False)
+        assert _config.load_simple_yaml(_CONFIG / "flink_conf.yaml")[key] == 60
+        monkeypatch.setenv("INVENTORY_SILVER_WATERMARK_DELAY_SECONDS", "45")
+        cfg = _config.load_simple_yaml(_CONFIG / "flink_conf.yaml")
+        assert _config.watermark_interval_sql(cfg, key, 60) == "INTERVAL '45' SECOND"
+        src = _read(_FLINK_JOBS / "inventory_silver_job.py")
+        assert "watermark_interval_sql" in src
+        assert key in src
 
