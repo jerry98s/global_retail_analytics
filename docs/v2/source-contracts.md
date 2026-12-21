@@ -25,7 +25,7 @@ See [`inputs.py`](../../demo/inputs.py) for exact columns and nullability rules.
 
 | Fixture | Initial delivery | Second delivery |
 |---|---|---|
-| Finance | `T100` appears at both stores, with a retry duplicate, a void and purchases on either side of a category change | Correct one sale 10 days after its business date and recognize a return 30 days after the sale |
+| Finance | `T100` appears at both stores, with a retry duplicate, a void and purchases on either side of a category change | Correct one sale outside a short lookback window and recognize a return 30 days after the sale |
 | Inventory | Two opening balances; a duplicate receipt and quiet days | Deliver a late movement backdated to the first business day |
 | Marketing | One authenticated and one anonymous session; a verified mapping and a grant | Revoke consent; keep prior purchases and anonymous session history |
 

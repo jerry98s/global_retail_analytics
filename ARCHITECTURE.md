@@ -1,4 +1,7 @@
-# Architecture Decision: Global Retail Analytics Platform
+# V1 Architecture: Global Retail Analytics Platform
+
+This is the retained streaming and AWS architecture. The lean daily demo
+has a separate [V2 execution design](docs/v2/architecture.md).
 
 
 
