@@ -25,6 +25,6 @@ on that side when the inputs meet their contracts. The reconciliation test
 fails on any mismatch without dropping the evidence table.
 
 Marketing reads `bronze.customer_purchases`, a projection of previously
-published nonvoid finance lines with a customer. Identical projected lines
-still count toward spend. Orders are distinct by store and transaction, and
-the internal `customer_spend` view never combines money across currencies.
+published nonvoid finance lines with a customer. Orders are distinct by store
+and transaction, so multiple lines only count as one order. Marketing does
+not aggregate monetary amounts.
