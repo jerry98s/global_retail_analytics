@@ -6,7 +6,8 @@ alwaysApply: false
 
 # Python Standards
 
-- Prefer repo **`.venv`** (`uv sync --group dev`); do not `pip install` dbt into system Python.
+- Prefer an isolated venv. See `docs/ENVIRONMENTS.md` for offline setup on
+  `main`; `uv sync --group dev` is for `local-testing-version`.
 - Type hints on signatures/returns; `structlog` for app logs (avoid `print()` in prod paths).
 - Dataclasses/Pydantic for validated event/schema models.
 - Handle I/O explicitly (files, S3, Kafka, Redshift, Airflow APIs).

@@ -1,385 +1,118 @@
-# Architecture Decision: Global Retail Analytics Platform
+# Global Retail Analytics architecture
 
+The warehouse serves daily POS finance, hourly operational inventory, and
+hourly Customer 360. The diagram describes `main` and its AWS wiring.
+[Environments](docs/ENVIRONMENTS.md) distinguishes the Docker and DuckDB path.
 
-
-## Problem Statement
-
-
-
-Three siloed data sources must power three distinct use cases with
-
-conflicting latency, cost, and complexity requirements:
-
-
-
-| Source | Characteristics | Use Case |
-
-|---|---|---|
-
-| POS transactions | Relational, daily snapshots | Finance fact table (T+8hr) |
-
-| Inventory system | Real-time JSON stream | Operational inventory (batch Gold dashboard) |
-
-| Marketing clickstream | Event logs, 10k/sec peak | Customer 360 (hourly dbt) |
-
-
-
----
-
-
-
-## Architecture Diagram
-
-
-
-End-to-end flow from the three sources through each storage layer to the
-
-serving tables. Table names match the Redshift DDL (`transformation/redshift/`)
-
-and dbt models (`transformation/dbt_project/`).
-
-
+## Data flow
 
 ```mermaid
-
 flowchart LR
-
-  subgraph SRC["Sources"]
-
-    POS["POS<br/>daily batch Parquet"]
-
-    INV["Inventory<br/>JSON stream"]
-
-    CLK["Clickstream<br/>~10k/sec"]
-
-  end
-
-
-
-  subgraph ING["Ingestion — Kafka (MSK)"]
-
-    KINV["inventory.events.v1"]
-
-    KCLK["clickstream.events.v1"]
-
-    KDLQ["dlq.clickstream.schema_violations"]
-
-  end
-
-  subgraph STREAM["Stream processing — Flink"]
-
-    FINV_B["inventory_bronze<br/>raw bytes + Kafka metadata"]
-
-    FINV["inventory_silver<br/>watermark + hourly agg"]
-
-    FCLK["clickstream_bronze<br/>raw bytes + Kafka metadata"]
-
-  end
-
-
-
-  subgraph BATCH["Batch — Airflow MWAA"]
-
-    POSJOB["generate_pos_parquet<br/>daily 01:15 UTC"]
-
-    C360["marketing_hourly_customer_360_pipeline<br/>hourly :00 UTC"]
-
-    SPK["Raw promotion + identity<br/>Spark on EMR (ADR-010/011)"]
-
-  end
-
-
-
-  subgraph LAKE["Lake — Iceberg / Parquet on S3"]
-
-    BRZ["Bronze<br/>clickstream_records<br/>inventory_records<br/>pos_transactions"]
-
-    SLV["Silver<br/>canonical events + quarantine + duplicates<br/>inventory_hourly<br/>identity_resolution · identity_edges"]
-
-  end
-
-
-
-  subgraph SPEC["Redshift Spectrum — external"]
-
-    EXT["POS Bronze + canonical Silver<br/>Spectrum external tables"]
-
-  end
-
-
-
-  subgraph DBT["dbt on Redshift"]
-
-    STG["staging.*"]
-
-    INT["intermediate.*<br/>identity · sessions · RFM"]
-
-    FIN["finance.* · marketing.*"]
-
-  end
-
-
-
-  subgraph ORCH["Orchestration — MWAA"]
-
-    DAG["warehouse_daily_batch_pipeline<br/>POS + returns → dbt finance → WAP publish"]
-
-  end
-
-
-
-  subgraph SERVE["Serving"]
-
-    SV["serving.* · App Runner dashboard"]
-
-    BI["BI / Finance / Marketing"]
-
-  end
-
-
-
-  POS --> POSJOB
-
-  INV --> KINV
-
-  CLK --> KCLK
-
-
-
-  KINV --> FINV_B
-
-  KINV --> FINV
-
-  KCLK --> FCLK
-
-
-
-
-  FCLK --> BRZ
-
-  FINV_B --> BRZ
-
-  FINV --> SLV
-
-  POSJOB --> BRZ
-
-
-
-  BRZ --> EXT
-
-  BRZ --> SPK
-
-  SPK --> SLV
-
-  SLV --> INT
-
-  EXT --> STG --> INT
-
-  INT --> FIN
-
-  FIN --> SV
-
-  FIN --> BI
-
-  SV --> BI
-
-
-
-  DAG --> POSJOB
-
-  DAG --> STG
-
-  C360 --> STG
-
+  POS["POS sales and returns"] --> Batch["S3 Bronze Parquet"] --> RS["Redshift external schemas"]
+  Batch --> Loyalty["Committed POS loyalty extract"] --> Identity["Spark hourly: canonical clickstream + identity"]
+  Web["Clickstream"] --> CK["Kafka clickstream"] --> CR["Flink raw capture"]
+  Scan["Inventory scanners"] --> IK["Kafka inventory"] --> IR["Flink raw capture"]
+  CR --> CB["Iceberg clickstream_records"] --> Identity
+  IR --> IB["Iceberg inventory_records"] --> Canonical["Spark daily: canonical inventory + coverage"]
+  IK --> Speed["Flink hourly inventory"] --> Glue["Glue Iceberg inventory_hourly"]
+  Identity --> Silver["Canonical Silver + committed Spectrum manifests"]
+  Canonical --> Silver --> RS
+  RS --> DBT["dbt staging, intermediate and Gold candidates"]
+  DBT --> WAP["Gold audit and atomic publish"]
+  WAP --> Published["Finance, marketing and summary"]
+  Published --> Views["Serving and MetricFlow metrics"]
+  Glue --> Views --> BI["Streamlit and BI"]
+  RS -. Silver contract checks .-> GE["Great Expectations"]
 ```
 
-
-
-## Layer Definitions
-
-
-
-**Bronze:** Raw, append-only, schema-on-read. Full fidelity. Iceberg on S3.
-
-Raw `*_records` retain binary keys/values, malformed payloads, nulls and repeated
-deliveries plus Kafka coordinates. No validation, deduplication or event-time
-watermark applies before landing. Legacy `bronze.*_events` is filtered history.
-
-Bronze partitions use UTC ingestion date, not business date. Flink checkpoints
-track processing progress; Iceberg snapshots identify committed table versions.
-Spark records the exact input versions and inventory coverage before writing
-outputs. See [ADR-019](docs/decisions/ADR-019-bronze-input-lineage.md).
-Snapshot retention is separate from raw-event retention. Cloud Bronze uses
-HadoopCatalog pending a coordinated and verified Glue cutover.
-
-
-
-**Silver:** Cleaned, deduplicated, schema-enforced. Iceberg on S3 (MoR for
-
-inventory upserts). Flink writes `silver.inventory_hourly`; Spark rebuilds
-`silver.inventory_events` from a pinned Bronze snapshot. Both validate the
-same inventory contract. `fact_inventory_snapshot` uses canonical events
-strictly before the covered hour. `serving.inventory_current_position` adds
-committed Flink observations at or after the live cutoff. Finance publishes
-the fact and cutoff together. The next Spark run reconciles its starting
-frontier against that live control row. See [ADR-012](docs/decisions/ADR-012-inventory-lambda.md)
-and the [inventory contracts](docs/data-model/inventory.md).
-The Spark identity job (ADR-010) writes `silver.identity_resolution`,
-`silver.identity_edges`, `silver.loyalty_link_claims` and
-`silver.device_session_associations` hourly from bronze clickstream + POS.
-Only verified account-to-loyalty logins merge customers; devices never do
-(ADR-003).
-
-Spark pins Bronze snapshots and rebuilds `silver.clickstream_events` and
-`silver.inventory_events`, plus quarantine/duplicate audits, before identity.
-dbt/GE consume canonical Silver exports from `consumer_current` through
-atomically replaced per-table manifests, never Iceberg data-file globs. Flink's
-`silver.inventory_hourly` speed layer uses Glue Iceberg directly.
-See [ADR-011](docs/decisions/ADR-011-replayable-bronze.md) and
-[cloud rollout/replay](docs/runbooks/bronze-replay.md). The independent live
-inventory aggregate and historical Gold require separate audited backfills.
-
-
-
-**Gold:** Business-ready, Kimball dimensional model. Redshift tables (bronze read
-
-via Spectrum over S3). Finance on **daily** batch; Customer 360 on **hourly** batch.
-Gold marts ship with Write-Audit-Publish ([ADR-009](docs/decisions/ADR-009-write-audit-publish.md)):
-live Gold is cloned into `finance_pending` / `marketing_pending` /
-`summary_pending`, dbt rebuilds tables there, dbt tests audit the pending
-copies, and one transaction promotes the DAG-owned set and records a receipt
-in `control.dataset_publication_history`.
-`marketing.dim_product` is catalog-owned; warehouse facts join the live table
-as of each row's business date ([ADR-016](docs/decisions/ADR-016-scd2-as-of-product-joins.md)).
-A failing run never touches the tables consumers read.
-
-
-
-**Summary:** Reusable daily rollups in schema `summary.*`, each from **one** Gold
-
-fact (no fact-to-fact joins). See `docs/data-model/platform-layers.md`.
-
-
-
-**Serving:** App Runner dashboard reads **Gold** tables on Redshift (and local
-
-DuckDB or Iceberg in dev). A dedicated Redis sub-5s path is **deferred** (see ADR-002).
-
-
-
-**Semantic layer:** dbt Semantic Layer (MetricFlow) over the `summary.*` tables.
-
-The dashboard runs SQL MetricFlow compiled per dialect, so metrics are defined
-
-once. On-hand is semi-additive and reads the dense `summary.inventory_position_daily`. See ADR-013.
-
-
-
-**Metadata:** Separate Redshift database `metadata` (`meta.*`) for catalog,
-
-pipeline runs, freshness, and DQ history — same workgroup, not Glue. See ADR-008.
-
-
-
----
-
-
-
-## Technology Choices (Summary)
-
-
-
-| Layer | Technology | Rationale |
-
-|---|---|---|
-
-| Message bus | Kafka (MSK) | Decouples producers from all consumers |
-
-| Stream processing | Apache Flink on EMR | Stateful ops, exactly-once, watermarks |
-
-| Graph processing | Spark and bounded union-find on EMR | True connected components for identity (ADR-010) |
-
-| Table format | Apache Iceberg | Engine-agnostic, schema evolution, multi-consumer |
-
-| Data warehouse | Amazon Redshift Serverless | All-AWS, pay-per-use RPUs, Spectrum reads S3 in place (ADR-005) |
-
-| Transformation | dbt Core | Version-controlled SQL, incremental models, lineage |
-
-| Orchestration | Airflow (MWAA) | Daily finance + hourly marketing DAGs |
-
-| Quality | dbt tests + GE + pytest | Gold gate (dbt tests), Silver event contract (GE), code contracts (pytest) |
-
-| IaC | Terraform | Reproducible infra, maps to existing team skills |
-
-
-
-Full rationale per decision: see `docs/decisions/` ADRs.
-
-
----
-
-
-
-## Latency SLAs (as implemented)
-
-
-| Pipeline | Latency | Mechanism |
-
-|---|---|---|
-
-| Inventory → Bronze | < 30 seconds | Flink continuous → Iceberg |
-
-| Inventory → Silver | < 10 minutes | Flink hourly snapshot job |
-
-| Inventory → Dashboard | Batch (daily/hourly Gold) | App Runner → Redshift `fact_inventory_snapshot` |
-
-| Clickstream → Bronze | < 30 seconds | Flink raw capture → Iceberg |
-
-| POS → Gold (fact_sales) | T + 8 hours | `warehouse_daily_batch_pipeline` → dbt |
-
-| Customer 360 refresh | < 75 minutes | `marketing_hourly_customer_360_pipeline` → dbt marketing marts |
-
-
-
-> **Deferred:** Flink → Redis sub-5s inventory dashboard (ADR-002 original target).
-
-> Revisit when operational SLA requires sub-minute store-floor actions.
-
-
-
----
-
-
-
-## Cost Summary (100GB scale, ap-southeast-1)
-
-
-
-| Component | Optimized Monthly Cost |
-
+### POS sales and returns
+
+The [batch generators](ingestion/batch/) produce deterministic, date-partitioned
+Parquet. Neither sales nor returns travel through Kafka. The
+[warehouse DAG](orchestration/airflow/dags/warehouse_daily_batch_pipeline.py)
+pins and verifies deliveries around dbt staging reads. It also publishes
+the committed loyalty extract for the marketing Spark job. The separate
+catalog DAG owns `marketing.dim_product`; finance waits up to two hours for
+its daily release and warns before falling back to the last published
+version. Facts join product history as of the business date.
+See [ADR-014](docs/decisions/ADR-014-catalog-refresh-frequency.md),
+[ADR-015](docs/decisions/ADR-015-pos-voids-and-returns.md) and
+[ADR-016](docs/decisions/ADR-016-scd2-as-of-product-joins.md).
+
+### Inventory
+
+The Flink speed job reads Kafka directly, bounds deduplication to event-time
+windows and writes provisional hourly movements. The daily Spark job reads
+pinned raw Bronze, validates and deduplicates events, and proves Kafka
+coverage. Finance publishes canonical inventory balances and the coverage
+cutoff together. The serving view adds only committed Flink hours at or after
+the live cutoff. A failed daily inventory Spark step leaves prior inventory
+and its cutoff live while finance can still publish POS.
+See the [inventory model](docs/data-model/inventory.md) and
+[publication runbook](docs/runbooks/inventory-publication.md).
+
+### Customer 360
+
+The hourly marketing job promotes clickstream and reads the committed
+POS loyalty extract, not the POS line tables, for Spark identity resolution.
+Spark builds components using bounded union-find on verified account-to-loyalty
+links. Devices are for session attribution, not customer merges. dbt
+reconstructs sessions, computes RFM and serves Customer 360 with consent
+gates. Anonymous sessions remain valid activity.
+See the [identity model](docs/data-model/identity-resolution.md) and
+[ADR-010](docs/decisions/ADR-010-spark-graphframes-identity.md).
+
+## Storage, quality and recovery
+
+- **Bronze:** `clickstream_records` and `inventory_records` retain raw Kafka
+  bytes, transport coordinates, malformed payloads and retries without
+  business validation, deduplication or an event-time watermark. Partitions
+  use UTC capture dates. Flink checkpoints track progress; Iceberg snapshots
+  identify committed versions. Legacy filtered Bronze `*_events` are not
+  replay-complete. Cloud raw Bronze remains HadoopCatalog pending a rehearsed
+  Glue cutover.
+- **Silver:** Spark publishes canonical events, duplicate and quarantine
+  audits, inventory coverage, and identity artifacts. Spectrum reads committed
+  per-table manifests under `consumer_current/`, not Iceberg data-file globs.
+  Flink's append-only `silver.inventory_hourly` is the exception: Redshift
+  reads the committed Glue Iceberg table directly
+  ([ADR-017](docs/decisions/ADR-017-hourly-iceberg-read.md)). GE checks canonical
+  Silver events; dbt audits Gold.
+- **Gold:** Each Airflow owner clones its live tables to pending schemas,
+  builds candidates, audits with dbt and the row-count gate, and publishes
+  its owned set in one Redshift transaction. That transaction records
+  `control.dataset_publication_history`. A failed audit does not replace
+  live tables. Staging and intermediates have their own owners and are not
+  part of the Gold transaction
+  ([ADR-009](docs/decisions/ADR-009-write-audit-publish.md)).
+- **Summary and serving:** Fact-level models retain historical keys.
+  Read the [layer and grain contracts](docs/data-model/platform-layers.md)
+  for rollups, including separate sales and return aggregates, dense daily
+  inventory positions and governed MetricFlow measures. The hourly current
+  position and dense published daily history have different consumers.
+- **Replay and metadata:** Spark registers immutable inputs before processing
+  and records completion separately from Gold publication. The metadata
+  database is fail-open observability, not the authoritative replay registry
+  or a Glue replacement. An input replay does not alone reproduce historic
+  Gold. The current cloud maintenance DAG inspects snapshots and refs; it
+  does not expire snapshots or delete files. See
+  [ADR-019](docs/decisions/ADR-019-bronze-input-lineage.md) and the
+  [replay runbook](docs/runbooks/bronze-replay.md).
+
+## Latency targets
+
+These are design targets, not measured AWS SLAs. The
+[evidence ledger](docs/evidence/README.md) records what has run.
+
+| Path | Target / schedule |
 |---|---|
+| Inventory and clickstream raw Bronze | Under 30 seconds; continuous Flink capture |
+| Provisional inventory Silver | Hourly windows, with a target of under 10 minutes for the closed window to reach Silver |
+| Inventory dashboard | Hourly provisional position plus daily reconciliation |
+| POS sales to Gold | T+8 hours; warehouse DAG starts at 01:15 UTC |
+| Customer 360 refresh | Under 75 minutes; hourly marketing DAG |
 
-| S3 storage (all tiers) | $430 |
-
-| Redshift managed storage | $100 |
-
-| EMR / Flink (Spot) | $330 |
-
-| Redshift Serverless compute (RPU) | $3,108 |
-
-| MSK (Serverless) | $400 |
-
-| Data transfer | $200 |
-
-| Monitoring/misc | $100 |
-
-| **Total** | **~$4,668** |
-
-
-
-Redis ($80/mo) excluded until the sub-5s path is implemented.
-
-
-
-Full model: [docs/decisions/ADR-004-cost-model.md](./docs/decisions/ADR-004-cost-model.md)
-
+The sub-five-second Redis path is deferred
+([ADR-002](docs/decisions/ADR-002-batch-vs-stream.md)).
+Technology rationale and illustrative cost assumptions live in the
+[ADRs](docs/decisions/), including the [cost model](docs/decisions/ADR-004-cost-model.md).

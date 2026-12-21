@@ -1,8 +1,8 @@
 """Load the DAG folder in real Airflow (CI, MWAA constraints).
 
-Fails on any import error, a missing or unexpected DAG id, or a task without an
-execution timeout or failure alert. Run with the plugins folder on Airflow's
-plugins path, as MWAA extracts plugins.zip::
+Fails on import errors, DAG drift, missing execution timeouts, or missing
+failure alerts. Run with the plugins folder on Airflow's plugins path, as
+MWAA extracts plugins.zip::
 
     python tests/integration/verify_dagbag.py orchestration/airflow/dags
 """
@@ -11,6 +11,7 @@ from __future__ import annotations
 import sys
 
 from airflow.models import DagBag
+from airflow.utils.trigger_rule import TriggerRule
 
 EXPECTED_DAGS = {
     "warehouse_daily_batch_pipeline",
@@ -21,8 +22,11 @@ EXPECTED_DAGS = {
     "lakehouse_daily_iceberg_maintenance",
 }
 
-# Tasks that only re-raise an upstream failure which already alerted.
+CATALOG_WAIT = ("warehouse_daily_batch_pipeline", "wait_for_catalog_publish")
+
+# These tasks have a single alert owner elsewhere in the DAG.
 NO_FAILURE_ALERT = {
+    CATALOG_WAIT,  # catalog_publish_check warns on any unsuccessful wait
     ("warehouse_daily_batch_pipeline", "gold_publish_outcome"),
 }
 
@@ -47,6 +51,19 @@ def main(dag_folder: str) -> int:
         for dag_id, task_id in sorted(NO_FAILURE_ALERT)
         if dag_id not in bag.dags or task_id not in bag.dags[dag_id].task_ids
     ]
+    warehouse = bag.dags.get(CATALOG_WAIT[0])
+    if warehouse is not None and CATALOG_WAIT[1] in warehouse.task_ids:
+        wait = warehouse.get_task(CATALOG_WAIT[1])
+        check = warehouse.task_dict.get("catalog_publish_check")
+        if (
+            not getattr(wait, "soft_fail", False)
+            or check is None
+            or check.task_id not in wait.downstream_task_ids
+            or check.trigger_rule != TriggerRule.ALL_DONE
+            or getattr(getattr(check, "python_callable", None), "__name__", None)
+            != "catalog_publish_check_task"
+        ):
+            problems.append(f"{'.'.join(CATALOG_WAIT)}: missing soft-fail warning handoff")
     for problem in problems:
         print(f"FAIL: {problem}")
     if problems:

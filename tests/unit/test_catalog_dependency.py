@@ -1,4 +1,5 @@
 import re
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -49,3 +50,28 @@ def test_stale_message_names_the_missing_publish() -> None:
     assert "dim_product not refreshed" in subject
     assert "skipped" in message
     assert f"{cd.CATALOG_DAG_ID}.{cd.CATALOG_PUBLISH_TASK_ID}" in message
+
+
+@pytest.mark.parametrize("wait_state", ["success", "skipped", "failed", None])
+def test_catalog_check_owns_the_warning_and_does_not_block_finance(
+    monkeypatch: pytest.MonkeyPatch, wait_state: str | None,
+) -> None:
+    alerts: list[tuple[str, str]] = []
+    monkeypatch.setitem(
+        sys.modules, "alerting", SimpleNamespace(publish_alert=lambda *message: alerts.append(message))
+    )
+
+    def wait_task(task_id: str) -> SimpleNamespace:
+        assert task_id == cd.WAIT_TASK_ID
+        return SimpleNamespace(state=wait_state)
+
+    outcome = cd.catalog_publish_check_task(
+        dag_run=SimpleNamespace(run_id="finance-run", get_task_instance=wait_task)
+    )
+
+    if wait_state == "success":
+        assert outcome == "published"
+        assert not alerts
+    else:
+        assert outcome == "stale"
+        assert alerts == [cd.stale_catalog_message(wait_state, "finance-run")]

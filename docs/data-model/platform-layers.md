@@ -5,33 +5,16 @@ Bronze/Silver/Gold to alternate branding.
 
 ## Layer stack
 
-```text
-Kafka / POS batch
-        │
-        ▼
-   Bronze (Iceberg) ──► Silver (Iceberg windowed)
-        │                      │
-        └──────────┬───────────┘
-                   ▼
-         Spectrum / staging / intermediate
-                   ▼
-              Gold (Kimball)
-                   │
-         ┌─────────┴─────────┐
-         ▼                   ▼
-      Summary             Serving
-   (reusable rollups)   (consumer views)
-         │
-         └──────► metadata DB (ops / DQ / catalog)
-```
+See the [end-to-end flow](../../ARCHITECTURE.md#data-flow) for which engine
+writes and reads each layer.
 
 | Platform layer | Schemas / systems | Role |
 |----------------|-------------------|------|
-| Bronze | `bronze.*` (Iceberg; POS also Spectrum) | Append-only `*_records` binary Kafka ledgers / POS |
+| Bronze | `bronze.*` | Append-only Iceberg `*_records` for Kafka; partitioned POS and returns Parquet registered in Spectrum |
 | Silver | `silver.*` | Canonical `*_events`, quarantine/duplicate audits, identity, live inventory aggregate |
 | Detail transform | `staging.*`, `intermediate.*` | dbt detail prep |
 | Gold | `finance.*`, `marketing.*` | Atomic Kimball facts/dims |
-| Summary | `summary.*` | Reusable aggregates from **one** Gold fact |
+| Summary | `summary.*` | Reusable aggregates, ordinarily from one Gold table; see grain rules below |
 | Serving | `serving.*` | Consumer-facing views (`customer_360_serving` and `inventory_current_position` are dbt-managed; `dim_product_current` remains Redshift DDL) |
 | Metadata | `metadata.meta.*` | Catalog + pipeline/DQ/freshness history |
 
@@ -46,8 +29,10 @@ Legacy Bronze `*_events` are filtered history, not replay-complete records.
 | Environment analytics | `dev` or `prod` | `local_retail.duckdb` | staging → Gold → Summary → Serving |
 | Metadata | `metadata` (same workgroup) | `local_metadata.duckdb` | `meta.*` only |
 
-Glue remains the Iceberg/Spectrum catalog. The `metadata` database is observability
-and governance history, not a metastore replacement.
+Glue catalogs external tables, including the hourly inventory Iceberg feed.
+Cloud raw Bronze remains on HadoopCatalog until the
+[Glue migration](../runbooks/iceberg-glue-migration.md) is verified. The
+`metadata` database is observability and governance history, not a catalog.
 
 See [ADR-008](../decisions/ADR-008-metadata-database.md).
 

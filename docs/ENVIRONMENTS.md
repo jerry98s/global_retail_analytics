@@ -4,22 +4,22 @@ Three flavours — one deployment path for cloud, one branch for local:
 
 | Flavour | Where | What runs | Use for |
 |---|---|---|---|
-| **local** | your laptop (`local-testing-version` branch) | Docker Compose: Kafka + Flink + Iceberg on local disk | Inner loop, unit tests, dashboard local mode |
+| **local** | your laptop (`local-testing-version` branch) | Docker Compose: Kafka, Flink, Spark and local Iceberg; DuckDB for dbt | Inner loop, integration tests, dashboard local mode |
 | **dev** | AWS | MSK + EMR + Redshift + S3 + optional MWAA (platform stack) | Full pipeline integration, pre-prod validation |
 | **prod** | AWS | Same platform stack, prod-sized tfvars | Production workload |
 
 > **Single source of truth:** cloud **dev** and **prod** share the same Terraform
 > code (`infra/terraform/`), the same Flink jobs, dbt project, and Airflow DAGs.
 > Only `envs/<env>.tfvars` and state keys differ. Local dev is isolated on the
-> `local-testing-version` branch with Docker-only settings (short silver
-> windows, `.local/iceberg` bind-mount, Flink before simulate for
-> `latest-offset`) — never merged to `main` except via cherry-pick of
-> specific shared fixes.
+> `local-testing-version` branch with Docker-only settings (short Silver
+> windows, `.local/iceberg` bind-mount and DuckDB bridge). Port specific
+> shared changes; do not merge the environment wiring as a package.
 
 **Local dbt vs local Flink:** Default local dbt (`-DbtSource iceberg`) loads
-Flink Parquet from `.local/iceberg` plus local POS Parquet into DuckDB; only
-`dim_date` / `dim_store` stay as seeds. Use `-DbtSource seeds` for curated
-CSV fixtures (identity CI). Python tooling uses **`.venv`** (`uv sync --group dev`).
+committed Flink and Spark outputs plus local POS Parquet into DuckDB.
+`dim_date`, `dim_store`, `product_master` and `inventory_opening_balance`
+remain seeds. Use `-DbtSource seeds` for curated fixtures, not to verify
+the lakehouse handoff.
 
 ---
 
@@ -89,7 +89,7 @@ git checkout local-testing-version
 uv sync --group dev
 .\scripts\local\run_local_stack.ps1 -Task up
 .\scripts\local\run_local_stack.ps1 -Task topics
-.\scripts\local\run_local_stack.ps1 -Task flink      # before simulate (latest-offset)
+.\scripts\local\run_local_stack.ps1 -Task flink      # resumes committed Kafka group offsets
 .\scripts\local\run_local_stack.ps1 -Task simulate
 .\scripts\local\run_local_stack.ps1 -Task pos-parquet
 .\scripts\local\run_local_stack.ps1 -Task spark      # Spark identity (ADR-010); Docker profile spark
@@ -99,6 +99,21 @@ docker compose -f infra/docker/compose/docker-compose.yml -f infra/docker/compos
 
 For querying the local Iceberg warehouse: see
 [`docs/runbooks/local-data-queries.md`](./runbooks/local-data-queries.md).
+
+### Offline checks (`main`)
+
+`main` does not declare the local branch's `dev` dependency group. To mirror
+the offline CI jobs on a fresh checkout, use an isolated Python 3.11 venv:
+
+```powershell
+uv venv --python 3.11
+uv pip install pytest==8.4.1 ruff==0.6.9 pyyaml==6.0.2 "duckdb>=1.5,<2.0" "pyarrow>=15,<23" "jinja2>=3.1,<4"
+uv run --no-sync pytest tests/unit -q -m unit
+uv run --no-sync ruff check ingestion streaming scripts quality orchestration spark tests
+```
+
+For dbt, Spark and Airflow checks, use the commands and dependencies in
+[CI](../.github/workflows/ci.yml) and the [verification runbook](runbooks/codex-workflow.md).
 
 ---
 
@@ -117,27 +132,7 @@ For querying the local Iceberg warehouse: see
 
 ## End-to-end data flow (cloud)
 
-```
-MSK topics
-  ├─ inventory.events.v1  → Flink inventory_bronze  → s3://…-bronze/iceberg/bronze/inventory_records/
-  ├─ (same topic)         → Flink inventory_hourly   → s3://…-silver/iceberg/silver/inventory_hourly/
-  └─ clickstream.events.v1 → Flink clickstream_bronze → s3://…-bronze/iceberg/bronze/clickstream_records/
-
-Airflow warehouse_daily_batch_pipeline (01:15 UTC)
-  ├─ generate_pos_parquet         → s3://…-bronze/iceberg/bronze/pos_transactions/data/dt=…/
-  └─ generate_pos_returns_parquet → s3://…-bronze/iceberg/bronze/pos_returns/data/dt=…/
-
-Redshift Spectrum (transformation/redshift/spectrum/bronze_external_tables.sql)
-  ├─ bronze.pos_transactions, bronze.pos_returns (batch)
-  └─ silver.{inventory_events, clickstream_events} (Spark canonical exports)
-
-dbt (staging → intermediate → marts) → finance.* / marketing.* / summary.*
-
-GE checkpoint silver_events_daily → validates silver.{inventory_events, clickstream_events} (Gold is gated by dbt tests in WAP)
-
-metadata DB (same Redshift workgroup; local branch: local_metadata.duckdb)
-  └─ meta.{layer_catalog, metric_catalog, pipeline_run, table_freshness, dq_check_result}
-```
+See the [architecture and flow ownership](../ARCHITECTURE.md#data-flow).
 
 **Data rollout order:** infrastructure via `run_terraform.ps1`, raw Flink jobs,
 committed Bronze snapshots + POS, Spark promotion/identity, then Spectrum SQL

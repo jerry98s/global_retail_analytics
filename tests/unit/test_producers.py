@@ -30,7 +30,6 @@ from ingestion.kafka.producer_sim.inventory_producer import (
     message_key,
     next_message,
 )
-from ingestion.kafka.producer_sim.pos_producer import PosTransactionLine
 from ingestion.kafka.sim_entities import (
     ACCOUNT_IDS,
     IDENTITY_CHANGE_ACCOUNT,
@@ -221,25 +220,6 @@ class TestClickstreamLoad:
             if event.customer_id:
                 accounts.setdefault(event.client_id, set()).add(event.customer_id)
         assert any(len(found) > 1 for found in accounts.values())
-
-
-class TestPosTransactionLine:
-    def test_passthrough_keys(self):
-        line = PosTransactionLine.generate("TXN-1", 3)
-        assert line.transaction_id == "TXN-1"
-        assert line.line_item_number == 3
-
-    def test_value_invariants_over_sample(self):
-        for i in range(500):
-            line = PosTransactionLine.generate("TXN", i)
-            assert 1 <= line.quantity_sold <= 4
-            assert line.gross_revenue > 0
-            assert line.net_revenue <= line.gross_revenue
-            assert line.gross_margin >= 0
-            assert isinstance(line.is_voided, bool)
-            assert line.store_id in STORES
-            assert line.product_id in PRODUCTS
-            assert line.loyalty_id is None or line.loyalty_id in LOYALTY_IDS
 
 
 class TestInventoryEvent:

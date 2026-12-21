@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from orchestration.airflow.plugins.dbt_selectors import WAREHOUSE_MART_SELECT
+
 _REPO = Path(__file__).resolve().parents[2]
 _DBT = _REPO / "transformation" / "dbt_project"
 _DAGS = _REPO / "orchestration" / "airflow" / "dags"
@@ -58,10 +60,8 @@ class TestClickstreamDbtGapFixes:
         assert "json_extract_path_text" in src
 
     def test_warehouse_daily_owns_finance_marts_only(self) -> None:
-        src = _read(_DAGS / "warehouse_daily_batch_pipeline.py")
-        assert "marts.finance" in src
-        # Selector for dbt_mart_models must be finance-only, not whole marts/.
-        assert '"marts"' not in src and "'marts'" not in src
+        # Select one mart directory, never the entire marts tree.
+        assert [token for token in WAREHOUSE_MART_SELECT.split() if token.startswith("marts")] == ["marts.finance"]
 
     def test_marketing_hourly_owns_c360_not_catalog(self) -> None:
         src = _read(_DAGS / "marketing_hourly_customer_360_pipeline.py")
